@@ -95,6 +95,9 @@ def integral(r):
 
 def step(action, args):
     owned = owners()
+    recovery = STATE / "recovery.json"
+    plan = json.loads(recovery.read_text()) if recovery.exists() else {}
+    primary_extra = set(plan.get("primary_extension_distances", []))
     active, endpoints, legacy = processes()
     # Only the primary writes authoritative reservations. The secondary activates
     # a copy after inputs and the immutable threshold history have been verified.
@@ -146,7 +149,7 @@ def step(action, args):
     if action == "export":
         assert HOST == SECONDARY
         raw, fits = [], []
-        for r in owned:
+        for r in sorted((set(owned) | set(EXTRA)) - primary_extra):
             rr, ff = files(r)
             raw.extend(rr)
             fits.extend(ff)
@@ -155,10 +158,8 @@ def step(action, args):
     dedicated = {(r,s) for r in EXTRA for s in SECTORS if not done(r,s)} if (
         HOST == SECONDARY and "extension" in legacy) else set()
     slots = (16 if HOST == PRIMARY else 20) - 2*len(endpoints) - 4*len(active | dedicated)
-    recovery = STATE / "recovery.json"
     retry_jobs = []
-    if recovery.exists():
-        plan = json.loads(recovery.read_text())
+    if plan:
         retry_jobs = [tuple(job) for job in plan["jobs"]]
         remaining = plan["max_active_solvers"] - len(active | dedicated) - len(endpoints)
         slots = min(slots, 4 * max(0, remaining))
@@ -168,8 +169,9 @@ def step(action, args):
     if HOST == PRIMARY:
         eligible += [r for r in GRID if r not in owned]
     pending = [(r,s) for r in eligible for s in SECTORS if (r,s) not in active and not done(r,s)]
-    if HOST == SECONDARY and "extension" not in legacy:
+    if "extension" not in legacy:
         pending.extend((r,s) for r,s in retry_jobs if r in EXTRA and s in SECTORS
+                       and (r in primary_extra) == (HOST == PRIMARY)
                        and (r,s) not in active and not done(r,s))
     for r,s in pending:
         if action != "tick" or slots < 4:
@@ -186,7 +188,8 @@ def step(action, args):
                              start_new_session=True)
         slots -= 4
         launched.append([r,s])
-    distances = GRID if HOST == PRIMARY else [*owned, *EXTRA]
+    # The primary publishes both the local and the relayed extension fits.
+    distances = [*GRID, *EXTRA] if HOST == PRIMARY else (set(owned) | set(EXTRA)) - primary_extra
     complete = all(done(r,s) for r in distances for s in SECTORS)
     return dict(host=HOST, owners=owned, active=sorted(active), endpoint_sectors=sorted(endpoints),
                 free_slots=max(0,slots//4), launched=launched,

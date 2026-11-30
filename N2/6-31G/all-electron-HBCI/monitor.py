@@ -29,10 +29,12 @@ def host_grid(root, host):
     grid = read_json(root.parent / "all-electron-FCI/input.json")
     owners = read_json(root / ".cluster/owners.json", {})
     delegated = {float(r) for r,h in owners.items() if h == HOSTS[1]}
+    recovery = read_json(root / ".cluster/recovery.json", {})
+    primary_extra = set(map(float, recovery.get("primary_extension_distances", [])))
     original = set(grid["distances_angstrom"])
     if host == HOSTS[0]:
-        return sorted(original - delegated)
-    return sorted(set(grid["additional_hbci_distances_angstrom"]) | delegated)
+        return sorted((original - delegated) | primary_extra)
+    return sorted((set(grid["additional_hbci_distances_angstrom"]) - primary_extra) | delegated)
 
 
 def tail(path, size=8000):

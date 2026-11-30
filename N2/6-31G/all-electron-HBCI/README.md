@@ -32,6 +32,8 @@ At tight selection thresholds, four production singlet calculations stopped in F
 
 For the November 29 recovery, the secondary dispatcher counts the independent endpoint check toward a two-solver limit. Its local `.cluster/recovery.json` lists the 2.50, 3.00 and 4.00 Å singlet retries. The primary resumed the 1.70 and 1.80 Å singlets. Earlier completed thresholds are reused.
 
+On November 30, after both primary retries qualified, the idle primary took back 2.50 Å and accepted the 3.00 Å singlet from the extension. The two nodes verified identical Hamiltonians and completed thresholds before transfer. The cluster relay also collects extension results from geometries still assigned to the secondary.
+
 From this directory run the following in the Forte2 environment. Raw calculation logs are preserved alongside the corresponding machine-readable data.
 
 ```sh
