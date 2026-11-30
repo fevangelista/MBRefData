@@ -173,7 +173,9 @@ def collect(root, host, target, live):
         for line in tail(Path.home()/"MBRefData-runs"/name, 16000):
             match = re.match(r"Failed \(([\d.]+), '([^']+)'\)",line)
             if match:
-                failures.add((float(match[1]),match[2]))
+                retried = read_json(root/".cluster/recovery.json", {}).get("jobs", [])
+                if [f"{float(match[1]):.2f}", match[2]] not in retried:
+                    failures.add((float(match[1]),match[2]))
     points = []
     for r in host_grid(root,host):
         checks = rank_checks(root,r)

@@ -76,6 +76,10 @@ t = time.monotonic()
 solver = _SelectedCISingleStateSolver(mo_space=MOSpace(nmo=norb, active_orbitals=list(range(norb))),
     state=state, ints=ints, nroot=nroots, active_orbsym=[irreps.tolist()], sci_params=params,
     davidson_liu_params=dav, die_if_not_converged=True, log_level=logger.VERBOSITY_INFO1)
+basis_corrections = []
+if args.space == "full" and args.sector == "singlet-Ag" and not args.buffer_roots:
+    from davidson_recovery import enable_initial_basis_recovery
+    basis_corrections = enable_initial_basis_recovery()
 solver.run()
 assert solver.eigensolver.converged and solver.sci_helper.num_new_dets_var() == 0
 energies = np.asarray(solver.e_var)
@@ -107,7 +111,7 @@ record = dict(execution_host=socket.gethostname(), space=args.space, distance_an
               E_var_plus_PT2_Eh=(energies+correction).tolist(), pt2_history=pt2_history,
               pt2_screening_change_Eh=change, pt2_screening_target_Eh=screening_target, spin_squared=list(helper.compute_spin2()),
               sha256=hashlib.sha256(archive.read_bytes()).hexdigest(), seconds=time.monotonic()-t,
-              dominant_coefficients=dominant)
+              dominant_coefficients=dominant, initial_basis_corrections=basis_corrections)
 temp=file.with_suffix(".tmp")
 temp.write_text(json.dumps(record,allow_nan=False)+"\n")
 temp.replace(file)

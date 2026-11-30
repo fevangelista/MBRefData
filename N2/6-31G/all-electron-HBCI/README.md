@@ -28,6 +28,10 @@ The original 20 Hamiltonians and initial HBCI thresholds were generated with For
 
 The two Sparks share the remaining original-grid refinements. The primary dispatcher in `cluster_queue.py` claims from the short-bond end, and `spark-6ad0` claims whole waiting geometries from the long-bond end as four-thread slots become available. A lock on `spark-66ea` serializes both claims. The secondary reserves capacity for the dedicated extension and its two-thread endpoint checks. The workstation runs `python3 cluster_relay.py CACHE_DIRECTORY` using its SSH connections to both nodes. It copies the archived Hamiltonian, completed thresholds and logs, verifies the Hamiltonian SHA-256, and returns new measurements to the primary publisher. During a workstation disconnect, running sectors continue on the Sparks. Each new threshold records its execution host in `execution_host`. Earlier thresholds retain the original host assignment described above.
 
+At tight selection thresholds, four production singlet calculations stopped in Forte2's initial Davidson basis check with off-diagonal overlaps just above 1e-11. For fresh two-root singlet guesses that fail this check, `davidson_recovery.py` reorthogonalizes the guess in its existing span using its small Gram matrix, then repeats the original Forte2 check before the first sigma evaluation. The retry is limited to Gram deviations at most 1e-8. Each new threshold file records any corrections in `initial_basis_corrections`. Energy, residual, spin, state matching, and extrapolation acceptance criteria are unchanged.
+
+For the November 29 recovery, the secondary dispatcher counts the independent endpoint check toward a two-solver limit. Its local `.cluster/recovery.json` lists the 2.50, 3.00 and 4.00 Å singlet retries. The primary resumed the 1.70 and 1.80 Å singlets. Earlier completed thresholds are reused.
+
 From this directory run the following in the Forte2 environment. Raw calculation logs are preserved alongside the corresponding machine-readable data.
 
 ```sh
