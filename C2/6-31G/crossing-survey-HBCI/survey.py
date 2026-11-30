@@ -18,12 +18,13 @@ here = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("r", type=float)
 parser.add_argument("--epsilon", type=float, default=0.002)
+parser.add_argument("--cholesky-tol", type=float, default=1e-12)
 args = parser.parse_args()
 os.chdir(here.parent / "all-electron-FCI")
 half = args.r / 2
 system = forte2.System(xyz=f"C 0 0 {-half:.8f}\nC 0 0 {half:.8f}", unit="angstrom",
                        basis_set="carbon-6-31g.json", symmetry=True,
-                       cholesky_tei=True, cholesky_tol=1e-12)
+                       cholesky_tei=True, cholesky_tol=args.cholesky_tol)
 hf = forte2.RHF(charge=0, e_tol=1e-12, d_tol=1e-9, maxiter=200,
                 irrep_occupations={"ag":4,"b1u":4,"b2u":2,"b3u":2})(system)
 hf.run()
@@ -92,7 +93,7 @@ for label,irrep,nroots in [("Ag",0,3),("B1g",1,2),("B2u",6,1)]:
     pt2 = np.array(helper.ept2_pt())
     blocks[label] = dict(ndet=helper.ndets(), S2=spin2.tolist(), C4=c4, Evar_Eh=e.tolist(),
                          Evar_plus_PT2_Eh=(e+pt2).tolist())
-record = dict(distance_angstrom=args.r,epsilon_var=args.epsilon,epsilon_PT2=1e-6,
+record = dict(distance_angstrom=args.r,cholesky_tol=args.cholesky_tol,epsilon_var=args.epsilon,epsilon_PT2=1e-6,
               RHF_Eh=float(hf.E),blocks=blocks)
 file = here/f"R-{args.r:.3f}-eps-{args.epsilon:g}.json"
 file.with_suffix(".tmp").write_text(json.dumps(record,indent=2)+"\n")

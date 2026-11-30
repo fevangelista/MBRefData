@@ -1,6 +1,6 @@
 # C₂ all-electron FCI grid in 6-31G
 
-[Options and distances](input.json) · [42 geometries in XYZ format](grid.xyz) · [Results and feasibility index](results.json) · [Full-space timing](pilot/README.md) · [HBCI crossing survey](../crossing-survey-HBCI/results.json)
+[Options and distances](input.json) · [42 geometries in XYZ format](grid.xyz) · [Singlet state-energy plot](../crossing-survey-HBCI/c2-states.png) · [Results and feasibility index](results.json) · [Full-space timing](pilot/README.md) · [HBCI crossing survey](../crossing-survey-HBCI/results.json)
 
 The grid covers 0.80–4.00 Å. Each XYZ frame places the two carbons on the z axis at ±R/2. The production target is the nonrelativistic clamped-nuclei Hamiltonian with all 12 electrons active in all 18 spatial orbitals, spherical 6-31G, and Cholesky integrals at 1e-12. The [carbon basis](carbon-6-31g.json) is archived from Basis Set Exchange. As of November 30, 2026 the files contain planned FCI geometries, a timing experiment, and a separate approximate survey. Converged C₂ reference eigenpairs remain pending.
 
