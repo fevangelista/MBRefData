@@ -72,8 +72,8 @@ def processes():
     return active, endpoints, legacy
 
 
-def files(r):
-    point = ROOT / "full" / f"R-{r}"
+def files(r, space="full"):
+    point = ROOT / space / f"R-{r}"
     raw, fits = [], []
     for s in SECTORS:
         for path in sorted(point.glob(s + "-*.json")):
@@ -153,7 +153,17 @@ def step(action, args):
             rr, ff = files(r)
             raw.extend(rr)
             fits.extend(ff)
-        return dict(raw=raw, fits=fits)
+        endpoint = ROOT / "diagnostics" / "R-4.00"
+        reports = [endpoint / name for name in ("results.json", "triplet-rank-check.json")]
+        endpoint_raw, _ = files("4.00", "diagnostics")
+        raw.extend(endpoint_raw)
+        complete = True
+        for report in reports:
+            data = json.loads(report.read_text()) if report.exists() else {}
+            if data.get("threshold_files"):
+                fits.append(str(report.relative_to(BASE)))
+            complete &= bool(data.get("rank_confirmed") and data.get("target_Eh") == target)
+        return dict(raw=raw, fits=fits, endpoint_complete=complete)
     assert action in ("tick","status")
     dedicated = {(r,s) for r in EXTRA for s in SECTORS if not done(r,s)} if (
         HOST == SECONDARY and "extension" in legacy) else set()

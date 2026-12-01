@@ -48,7 +48,7 @@ def cycle(cache):
     first = call(PRIMARY,"status")
     if first["failures"] or second["failures"]:
         print("Failed sectors", first["failures"],second["failures"],flush=True)
-    return first["complete"]
+    return first["complete"] and exports["endpoint_complete"]
 
 
 if __name__ == "__main__":
