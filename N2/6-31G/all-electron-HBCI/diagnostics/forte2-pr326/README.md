@@ -7,7 +7,7 @@ The archived failures occurred before the first Hamiltonian application in HBCI 
 | R (Å) | Original cycle-4 dimension | Original absolute overlap | PR molecular replay | Independent PR Gram defect | Largest cycle-4 energy difference (Eh) |
 |---:|---:|---:|---|---:|---:|
 | [1.70](R-1.70/results.json) | 19,476,740 | 1.16e-11 | cycle 4 in progress | 2.22e-15 | pending |
-| [1.80](R-1.80/results.json) | 26,963,421 | 1.48e-11 | cycle 3 in progress | pending | pending |
+| [1.80](R-1.80/results.json) | 26,963,421 | 1.48e-11 | cycle 4 in progress | 1.78e-15 | pending |
 | [2.50](R-2.50/results.json) | 22,610,740 | 1.06e-11 | cycle 2 converged | pending | pending |
 | [4.00](R-4.00/results.json) | 22,202,925 | 1.42e-11 | cycle 3 in progress | pending | pending |
 
