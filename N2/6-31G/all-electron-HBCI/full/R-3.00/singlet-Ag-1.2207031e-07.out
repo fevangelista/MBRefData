@@ -1,0 +1,1637 @@
+=================================================================================
+Content of /home/francesco/MBRefData-runs/N2/6-31G/all-electron-HBCI/threshold.py
+=================================================================================
+"""Solve one variational threshold and converge deterministic EN-PT2 at fixed wavefunction."""
+import argparse
+import hashlib
+import fcntl
+import json
+import socket
+from math import comb
+from pathlib import Path
+import time
+
+import numpy as np
+from forte2 import MOSpace, State
+from forte2.base_classes import DavidsonLiuParams, SelectedCIParams
+from forte2.helpers import logger
+from forte2.lib.det import Determinant, hilbert_space
+from forte2.sci.sci import _SelectedCISingleStateSolver
+from types import SimpleNamespace
+
+from grid import settings as options, screening_target
+
+root = Path(__file__).resolve().parent
+parent = root.parent / "all-electron-FCI"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("space", choices=["calibration", "validation", "full"])
+parser.add_argument("r", type=float, choices=options["distances_angstrom"])
+parser.add_argument("sector", choices=[s["label"] for s in options["states"]])
+parser.add_argument("epsilon", type=float)
+parser.add_argument("--tight-pt2-copy",action="store_true",help="Archive a stricter recomputation alongside the original threshold")
+parser.add_argument("--buffer-roots", type=int, choices=[3, 4, 5],
+                    help="Run a separate wide-guess diagnostic with extra roots")
+args = parser.parse_args()
+point = root / args.space / f"R-{args.r:.2f}"
+out_dir = point
+if args.buffer_roots:
+    out_dir = root/"diagnostics"/point.name if args.space=="full" else point/"buffered"
+out_dir.mkdir(exist_ok=True, parents=True)
+suffix = "-pt2" if args.tight_pt2_copy else ""
+file = out_dir / f"{args.sector}-{args.epsilon:.8g}{suffix}.json"
+# A coarse grid survey can meet a refinement worker at the same threshold.
+lock = file.with_suffix(".lock").open("a")
+fcntl.flock(lock, fcntl.LOCK_EX)
+if file.exists():
+    raise SystemExit(0)
+archive = (parent / point.name if args.space == "full" else point) / "hamiltonian.npz"
+target = next(s for s in options["states"] if s["label"] == args.sector)
+state = State(nel=14, multiplicity=target["multiplicity"], ms=target["ms"],
+              symmetry=target["irrep_index"], symmetry_label=target["irrep"])
+with np.load(archive) as a:
+    irreps = a["orbital_irreps"].astype(int)
+    ints = SimpleNamespace(E=float(a["scalar_Eh"]), H=a["h"], V=a["V"])
+pair = irreps[:, None] ^ irreps[None, :]
+# Forbidden operators have zero matrix elements inside a single target irrep.
+# The Frobenius bound also limits the effect if one compares the entire operator.
+forbidden_bound = 0.0
+for integrals, forbidden, count in [(ints.H, pair != 0, 14),
+        (ints.V, pair[:, :, None, None] != pair[None, None, :, :], comb(14, 2))]:
+    forbidden_bound += count * np.linalg.norm(integrals[forbidden])
+    integrals[forbidden] = 0.0
+if forbidden_bound >= 1e-6:
+    raise ValueError(f"Inspect symmetry labels: discarded-operator bound {forbidden_bound} Eh")
+norb = len(irreps)
+# Start from determinants of the requested irrep, including single and double excitations.
+# The guess restriction is lifted during heat-bath selection.
+seeds = hilbert_space(10, state.na, state.nb, 8, irreps[:10].tolist(), state.symmetry)
+nroots = args.buffer_roots or target["nroots"]
+if args.buffer_roots:
+    ref = Determinant("2"*state.nb+"a"*(state.na-state.nb))
+    seeds = hilbert_space(norb,state.na,state.nb,ref,2,8,irreps.tolist(),state.symmetry)
+dav = DavidsonLiuParams(e_tol=1e-11, r_tol=5e-8, basis_per_root=18, collapse_per_root=4,
+                       maxiter=250, ndets_per_guess=20)
+params = SelectedCIParams(guess_dets=seeds, var_threshold=args.epsilon,
+                          pt2_threshold=args.epsilon, e_tol=1e-13, maxcycle=120,
+                          num_batches_per_thread=2)
+logger.set_verbosity_level(logger.VERBOSITY_INFO1)
+t = time.monotonic()
+solver = _SelectedCISingleStateSolver(mo_space=MOSpace(nmo=norb, active_orbitals=list(range(norb))),
+    state=state, ints=ints, nroot=nroots, active_orbsym=[irreps.tolist()], sci_params=params,
+    davidson_liu_params=dav, die_if_not_converged=True, log_level=logger.VERBOSITY_INFO1)
+basis_corrections = []
+if args.space == "full" and args.sector == "singlet-Ag" and not args.buffer_roots:
+    from davidson_recovery import enable_initial_basis_recovery
+    basis_corrections = enable_initial_basis_recovery()
+solver.run()
+assert solver.eigensolver.converged and solver.sci_helper.num_new_dets_var() == 0
+energies = np.asarray(solver.e_var)
+assert np.all(np.diff(energies)>=0)
+helper = solver.sci_helper
+assert helper.ndets()==solver.evecs.shape[0]
+# No promotions during these calls: PT2 thresholds are compared in the identical space.
+pt2_history = []
+for pt_threshold in [1e-5, 2e-6, 4e-7, 8e-8, 1.6e-8, 3.2e-9, 0.0]:
+    helper.select_hbci(float("inf"), pt_threshold)
+    assert helper.ndets()==len(solver.dets)
+    correction = np.array(helper.ept2_pt())
+    assert np.isfinite(correction).all()
+    pt2_history.append(dict(threshold=pt_threshold, pt2_Eh=correction.tolist()))
+    if len(pt2_history)>=2:
+        change = float(np.max(abs(correction-pt2_history[-2]["pt2_Eh"])))
+        if change <= screening_target:
+            break
+if change > screening_target and pt_threshold != 0.0:
+    raise RuntimeError("PT2 screening did not converge")
+if pt_threshold == 0.0:
+    change = 0.0  # The external-space sum is unscreened.
+dominant = []
+for c in solver.evecs.T:
+    idx = np.argsort(abs(c))[-128:]
+    dominant.append({solver.dets[int(i)].str(norb):float(c[i]) for i in idx})
+record = dict(execution_host=socket.gethostname(), space=args.space, distance_angstrom=args.r, sector=args.sector,
+              forbidden_operator_bound_Eh=float(forbidden_bound), nroots=nroots, wide_guess=bool(args.buffer_roots), epsilon_var=args.epsilon, ndet=helper.ndets(), E_var_Eh=energies.tolist(),
+              E_var_plus_PT2_Eh=(energies+correction).tolist(), pt2_history=pt2_history,
+              pt2_screening_change_Eh=change, pt2_screening_target_Eh=screening_target, spin_squared=list(helper.compute_spin2()),
+              sha256=hashlib.sha256(archive.read_bytes()).hexdigest(), seconds=time.monotonic()-t,
+              dominant_coefficients=dominant, initial_basis_corrections=basis_corrections)
+temp=file.with_suffix(".tmp")
+temp.write_text(json.dumps(record,allow_nan=False)+"\n")
+temp.replace(file)
+print("Finished",file.name,record["ndet"],record["E_var_plus_PT2_Eh"],record["spin_squared"],flush=True)
+
+=================================================================================
+forte2: using 4 threads for parallel sections
+Number of guess determinants: 128
+S^2 values of the guess determinants: [-1.93140386e-15 -1.45640303e-15 -1.17695021e-15 -7.17501664e-16
+ -5.61848707e-16 -4.64567505e-16 -2.42527176e-16 -2.34997083e-18
+ -2.34997083e-18 -2.34997083e-18  0.00000000e+00  0.00000000e+00
+  0.00000000e+00  0.00000000e+00  0.00000000e+00  0.00000000e+00
+  0.00000000e+00  0.00000000e+00  0.00000000e+00  0.00000000e+00
+  0.00000000e+00  0.00000000e+00  0.00000000e+00  0.00000000e+00
+  0.00000000e+00  0.00000000e+00  0.00000000e+00  0.00000000e+00
+  0.00000000e+00  0.00000000e+00  0.00000000e+00  0.00000000e+00
+  0.00000000e+00  0.00000000e+00  1.20688682e-16  1.53421004e-16
+  3.90928029e-16  3.90928029e-16  3.90928029e-16  4.15101000e-16
+  4.15101000e-16  4.15101000e-16  4.15101000e-16  6.31006648e-16
+  8.09616561e-16  9.00974074e-16  9.19055961e-16  1.02619509e-15
+  1.27371371e-15  1.78768622e-15  1.78768622e-15  1.78768622e-15
+  1.78768622e-15  2.53640106e-15  2.00000000e+00  2.00000000e+00
+  2.00000000e+00  2.00000000e+00  2.00000000e+00  2.00000000e+00
+  2.00000000e+00  2.00000000e+00  2.00000000e+00  2.00000000e+00
+  2.00000000e+00  2.00000000e+00  2.00000000e+00  2.00000000e+00
+  2.00000000e+00  2.00000000e+00  2.00000000e+00  2.00000000e+00
+  2.00000000e+00  2.00000000e+00  2.00000000e+00  2.00000000e+00
+  2.00000000e+00  2.00000000e+00  2.00000000e+00  2.00000000e+00
+  2.00000000e+00  2.00000000e+00  2.00000000e+00  2.00000000e+00
+  2.00000000e+00  2.00000000e+00  2.00000000e+00  2.00000000e+00
+  2.00000000e+00  2.00000000e+00  2.00000000e+00  2.00000000e+00
+  2.00000000e+00  2.00000000e+00  2.00000000e+00  2.00000000e+00
+  2.00000000e+00  2.00000000e+00  2.00000000e+00  2.00000000e+00
+  2.00000000e+00  2.00000000e+00  2.00000000e+00  2.00000000e+00
+  2.00000000e+00  2.00000000e+00  6.00000000e+00  6.00000000e+00
+  6.00000000e+00  6.00000000e+00  6.00000000e+00  6.00000000e+00
+  6.00000000e+00  6.00000000e+00  6.00000000e+00  6.00000000e+00
+  6.00000000e+00  6.00000000e+00  6.00000000e+00  6.00000000e+00
+  6.00000000e+00  6.00000000e+00  6.00000000e+00  6.00000000e+00
+  6.00000000e+00  6.00000000e+00  1.20000000e+01  1.20000000e+01]
+Target S(S+1) = 0.0, found 54 eigenvalues close to it.
+Initial guess energies: [-108.72267871 -108.5300459 ]
+Number of determinants: 128
+
+===================================================================
+Selected CI Cycle 1
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 0.00531412 seconds (avg 0.00265706 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 0.00518535 seconds (avg 0.00259267 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 0.00575028 seconds (avg 0.00287514 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 0.00611277 seconds (avg 0.00305639 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  128
+  Variational added:                      97144
+  Total variational determinants:         97272
+  Perturbatively included:                0
+  Selection time:                         0.048 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.722678711027      0.000       -108.819230182877
+   1      -108.530045895832      0.000       -108.629616398037
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        97272
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.626362303430    +1.0872e+02    +5.3131e-01       4       0.6643                       
+   1      -108.728438277855    +1.0582e-01    +1.1099e-01       6       0.6617                       
+   2      -108.732532390666    +5.8567e-03    +6.6714e-02       8       0.6634                       
+   3      -108.733477302108    +1.2105e-03    +2.3678e-02      10       0.6790                       
+   4      -108.733582109356    +1.4122e-04    +1.7018e-02      12       0.6697                       
+   5      -108.733638607880    +9.0631e-05    +9.4315e-03      14       0.6820                       
+   6      -108.733660017902    +3.9155e-05    +7.3342e-03      16       0.6904                       
+   7      -108.733675190162    +2.9479e-05    +6.8517e-03      18       0.6831                       
+   8      -108.733685139563    +1.9579e-05    +5.4117e-03      20       0.6969                       
+   9      -108.733692834126    +1.5256e-05    +4.3891e-03      22       0.6895                       
+  10      -108.733697145018    +8.5671e-06    +3.5187e-03      24       0.6720                       
+  11      -108.733699670350    +5.0336e-06    +2.8168e-03      26       0.6841                       
+  12      -108.733701227217    +3.1080e-06    +2.1754e-03      28       0.6769                       
+  13      -108.733702448505    +2.4408e-06    +1.6919e-03      30       0.6663                       
+  14      -108.733703315252    +1.7329e-06    +1.5739e-03      32       0.6714                       
+  15      -108.733704229858    +1.8291e-06    +1.9969e-03      34       0.6629                       
+  16      -108.733706001852    +3.5439e-06    +3.0037e-03      36       0.7023                       
+  17      -108.733710165188    +8.3267e-06    +4.6527e-03      10       0.6609                       
+  18      -108.733714726736    +9.1231e-06    +4.8807e-03      12       0.6897                       
+  19      -108.733720517976    +1.1582e-05    +4.3251e-03      14       0.6878                       
+  20      -108.733724575184    +8.1144e-06    +3.1569e-03      16       0.7102                       
+  21      -108.733725989730    +2.8291e-06    +1.8948e-03      18       0.6795                       
+  22      -108.733726507363    +1.0353e-06    +1.1398e-03      20       0.7030                       
+  23      -108.733726755328    +4.9593e-07    +9.0269e-04      22       0.7085                       
+  24      -108.733726996451    +4.8225e-07    +9.9571e-04      24       0.7192                       
+  25      -108.733727371732    +7.5056e-07    +1.3645e-03      26       0.6950                       
+  26      -108.733727963510    +1.1836e-06    +1.4286e-03      28       0.7094                       
+  27      -108.733728343414    +7.5981e-07    +9.8366e-04      30       0.6864                       
+  28      -108.733728527556    +3.6828e-07    +6.7238e-04      32       0.7009                       
+  29      -108.733728627655    +2.0020e-07    +5.4313e-04      34       0.7243                       
+  30      -108.733728722235    +1.8916e-07    +6.3493e-04      36       0.6923                       
+  31      -108.733728851564    +2.5866e-07    +6.5228e-04      10       0.7282                       
+  32      -108.733728921329    +1.3953e-07    +5.6928e-04      12       0.6949                       
+  33      -108.733728978035    +1.1341e-07    +4.6238e-04      14       0.6735                       
+  34      -108.733729018626    +8.1183e-08    +4.2893e-04      16       0.6910                       
+  35      -108.733729066580    +9.5907e-08    +3.5840e-04      18       0.6914                       
+  36      -108.733729089719    +4.6278e-08    +3.2818e-04      20       0.6976                       
+  37      -108.733729115488    +5.1538e-08    +3.0236e-04      22       0.7068                       
+  38      -108.733729141088    +5.1201e-08    +3.1250e-04      24       0.6874                       
+  39      -108.733729166317    +5.0457e-08    +2.7426e-04      26       0.7020                       
+  40      -108.733729186133    +3.9632e-08    +2.4278e-04      28       0.6821                       
+  41      -108.733729197816    +2.3367e-08    +1.7080e-04      30       0.6781                       
+  42      -108.733729203588    +1.1544e-08    +1.1300e-04      32       0.6954                       
+  43      -108.733729205802    +4.4277e-09    +6.7595e-05      34       0.6848                       
+  44      -108.733729206484    +1.3627e-09    +3.1616e-05      36       0.6758                       
+  45      -108.733729206630    +2.9321e-10    +1.5117e-05      10       0.6911                       
+  46      -108.733729206657    +5.4456e-11    +8.5491e-06      12       0.6887                       
+  47      -108.733729206672    +3.0056e-11    +5.8006e-06      14       0.6856                       
+  48      -108.733729206678    +1.1568e-11    +3.5876e-06      16       0.6813                       
+  49      -108.733729206680    +3.9364e-12    +1.8979e-06      18       0.6858                       
+  50      -108.733729206680    +9.6634e-13    +1.1626e-06      20       0.6676                       
+  51      -108.733729206681    +4.6896e-13    +8.1415e-07      22       0.6816                       
+  52      -108.733729206681    +3.4106e-13    +5.5051e-07      24       0.7141                       
+  53      -108.733729206681    +9.9476e-14    +3.4285e-07      26       0.7089                       
+  54      -108.733729206681    +9.9476e-14    +2.2968e-07      28       0.7059                       
+  55      -108.733729206681    +1.5632e-13    +1.3532e-07      30       0.6765                       
+  56      -108.733729206681    +8.5265e-14    +8.4805e-08      32       0.7012                       
+  57      -108.733729206681    +4.2633e-14    +5.7298e-08      34       0.6948                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 40.627 seconds.
+
+
+===================================================================
+Selected CI Cycle 2
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 1.1369 seconds (avg 0.568451 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 0.942802 seconds (avg 0.471401 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 1.08564 seconds (avg 0.542818 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 0.977052 seconds (avg 0.488526 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  97272
+  Variational added:                      5665060
+  Total variational determinants:         5762332
+  Perturbatively included:                0
+  Selection time:                         4.465 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.835134860330      0.000       -108.840210307612
+   1      -108.632323553032      0.000       -108.636978980529
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        5762332
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.733729206685    +1.0884e+02    +1.5807e-01       4      61.7313                       
+   1      -108.738688218904    +5.3127e-03    +3.5195e-02       6      61.6761                       
+   2      -108.739040280514    +3.8230e-04    +1.2920e-02       8      61.2998                       
+   3      -108.739069727496    +3.0155e-05    +6.8466e-03      10      61.6107                       
+   4      -108.739078895020    +1.0089e-05    +4.1074e-03      12      61.8019                       
+   5      -108.739082101648    +3.2271e-06    +2.5294e-03      14      62.0807                       
+   6      -108.739083240578    +1.3712e-06    +1.8516e-03      16      62.4717                       
+   7      -108.739083829925    +1.0095e-06    +1.4603e-03      18      63.1373                       
+   8      -108.739084311457    +9.1317e-07    +1.5462e-03      20      61.0680                       
+   9      -108.739084679768    +7.1890e-07    +1.4299e-03      22      60.3615                       
+  10      -108.739084941575    +5.1654e-07    +1.0931e-03      24      57.7759                       
+  11      -108.739085102854    +3.1933e-07    +8.5312e-04      26      57.7135                       
+  12      -108.739085209970    +2.1278e-07    +7.4695e-04      28      57.3849                       
+  13      -108.739085296902    +1.7331e-07    +6.9543e-04      30      57.4020                       
+  14      -108.739085367274    +1.4059e-07    +6.1862e-04      32      65.1326                       
+  15      -108.739085431220    +1.2785e-07    +5.4750e-04      34      63.7510                       
+  16      -108.739085509814    +1.5717e-07    +7.0122e-04      36      66.2028                       
+  17      -108.739085654045    +2.8846e-07    +1.0674e-03      10      63.7149                       
+  18      -108.739085823342    +3.3859e-07    +1.1877e-03      12      63.7821                       
+  19      -108.739086126794    +6.0690e-07    +1.4699e-03      14      64.1164                       
+  20      -108.739086590264    +9.2694e-07    +1.7629e-03      16      63.2206                       
+  21      -108.739086940255    +6.9998e-07    +1.2009e-03      18      64.0286                       
+  22      -108.739087087780    +2.9505e-07    +8.1966e-04      20      62.6187                       
+  23      -108.739087167996    +1.6043e-07    +6.2261e-04      22      64.2424                       
+  24      -108.739087219324    +1.0266e-07    +4.9524e-04      24      65.4270                       
+  25      -108.739087248292    +5.7937e-08    +3.7354e-04      26      64.8665                       
+  26      -108.739087267840    +3.9095e-08    +3.0873e-04      28      64.7669                       
+  27      -108.739087278584    +2.1488e-08    +2.2655e-04      30      64.9533                       
+  28      -108.739087284492    +1.1816e-08    +1.4975e-04      32      64.0100                       
+  29      -108.739087287952    +6.9206e-09    +1.3050e-04      34      64.9282                       
+  30      -108.739087290632    +5.3600e-09    +1.2337e-04      36      65.4042                       
+  31      -108.739087292879    +4.4944e-09    +1.0442e-04      10      61.8878                       
+  32      -108.739087293731    +1.7013e-09    +9.0200e-05      12      63.2828                       
+  33      -108.739087294814    +2.1672e-09    +7.8391e-05      14      59.7894                       
+  34      -108.739087295639    +1.6492e-09    +7.3302e-05      16      56.6285                       
+  35      -108.739087296368    +1.4591e-09    +6.5074e-05      18      56.5266                       
+  36      -108.739087297086    +1.4345e-09    +5.7343e-05      20      57.6387                       
+  37      -108.739087297772    +1.3732e-09    +6.6942e-05      22      64.0730                       
+  38      -108.739087298639    +1.7344e-09    +8.3046e-05      24      64.1600                       
+  39      -108.739087299984    +2.6888e-09    +1.0070e-04      26      64.0517                       
+  40      -108.739087302063    +4.1583e-09    +1.2355e-04      28      64.3439                       
+  41      -108.739087304825    +5.5244e-09    +1.3196e-04      30      62.7586                       
+  42      -108.739087308048    +6.4458e-09    +1.3678e-04      32      66.7084                       
+  43      -108.739087310725    +5.3543e-09    +1.1484e-04      34      66.5238                       
+  44      -108.739087312537    +3.6236e-09    +9.4716e-05      36      66.7598                       
+  45      -108.739087313704    +2.3341e-09    +7.0117e-05      10      57.7252                       
+  46      -108.739087314049    +6.8874e-10    +4.2566e-05      12      56.8339                       
+  47      -108.739087314278    +4.5824e-10    +3.1466e-05      14      60.4712                       
+  48      -108.739087314396    +2.3579e-10    +2.6095e-05      16      56.6517                       
+  49      -108.739087314480    +1.6932e-10    +2.2152e-05      18      56.6003                       
+  50      -108.739087314532    +1.0421e-10    +1.3726e-05      20      66.2847                       
+  51      -108.739087314555    +4.4835e-11    +9.2761e-06      22      65.2158                       
+  52      -108.739087314564    +1.8133e-11    +6.0713e-06      24      64.5104                       
+  53      -108.739087314567    +6.9917e-12    +3.0625e-06      26      66.9448                       
+  54      -108.739087314568    +1.8616e-12    +1.7104e-06      28      65.7360                       
+  55      -108.739087314569    +5.8265e-13    +1.0701e-06      30      64.4861                       
+  56      -108.739087314569    +3.2685e-13    +7.2487e-07      32      64.5344                       
+  57      -108.739087314569    +0.0000e+00    +4.7059e-07      34      62.9918                       
+  58      -108.739087314569    +1.7053e-13    +2.8813e-07      36      66.4582                       
+  59      -108.739087314569    +7.1054e-14    +2.4262e-07      10      64.6321                       
+  60      -108.739087314569    +6.9633e-13    +1.4677e-07      12      61.2685                       
+  61      -108.739087314569    +1.4211e-14    +1.2762e-07      14      65.4185                       
+  62      -108.739087314569    +4.2633e-14    +1.1144e-07      16      64.7794                       
+  63      -108.739087314569    +1.4211e-14    +9.1551e-08      18      62.5879                       
+  64      -108.739087314569    +1.4211e-14    +5.4627e-08      20      63.4163                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 4136.379 seconds.
+
+
+===================================================================
+Selected CI Cycle 3
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 17.2949 seconds (avg 8.64746 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 16.2755 seconds (avg 8.13777 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 17.4235 seconds (avg 8.71174 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 16.5399 seconds (avg 8.26997 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  5762332
+  Variational added:                      21305070
+  Total variational determinants:         27067402
+  Perturbatively included:                0
+  Selection time:                         35.442 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840874519497      0.000       -108.840950462569
+   1      -108.637300109641      0.000       -108.637379987606
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        27067402
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739087315656    +1.0884e+02    +2.3693e-02       4     351.5445                       
+   1      -108.739166674620    +8.0213e-05    +3.9457e-03       6     335.9884                       
+   2      -108.739169232849    +2.5838e-06    +7.6545e-04       8     331.7220                       
+   3      -108.739169350486    +1.2263e-07    +2.9497e-04      10     325.3839                       
+   4      -108.739169357642    +9.7521e-09    +1.1236e-04      12     345.9174                       
+   5      -108.739169358878    +1.9379e-09    +6.4362e-05      14     344.3344                       
+   6      -108.739169359243    +5.8405e-10    +3.7118e-05      16     336.2577                       
+   7      -108.739169359402    +2.5415e-10    +2.2291e-05      18     358.6113                       
+   8      -108.739169359466    +1.0613e-10    +1.4578e-05      20     346.0623                       
+   9      -108.739169359493    +4.6015e-11    +9.5872e-06      22     349.7941                       
+  10      -108.739169359507    +2.5082e-11    +8.4063e-06      24     363.0747                       
+  11      -108.739169359516    +1.5660e-11    +6.2554e-06      26     358.6266                       
+  12      -108.739169359521    +8.8960e-12    +4.7355e-06      28     374.0307                       
+  13      -108.739169359524    +6.0254e-12    +4.1167e-06      30     352.0301                       
+  14      -108.739169359527    +5.4996e-12    +4.2152e-06      32     347.8435                       
+  15      -108.739169359530    +5.9828e-12    +4.3280e-06      34     337.2012                       
+  16      -108.739169359532    +5.2296e-12    +3.8186e-06      36     335.7807                       
+  17      -108.739169359534    +3.0411e-12    +2.8113e-06      10     329.7968                       
+  18      -108.739169359533    +1.3216e-12    +1.8815e-06      12     345.3157                       
+  19      -108.739169359534    +1.9753e-12    +2.6911e-06      14     366.8958                       
+  20      -108.739169359535    +2.0179e-12    +2.9483e-06      16     350.7144                       
+  21      -108.739169359536    +2.0890e-12    +3.3603e-06      18     346.6215                       
+  22      -108.739169359538    +3.1264e-12    +3.7386e-06      20     359.7967                       
+  23      -108.739169359540    +4.7891e-12    +4.1665e-06      22     353.9823                       
+  24      -108.739169359542    +3.6380e-12    +3.2171e-06      24     330.6229                       
+  25      -108.739169359543    +2.1885e-12    +2.2435e-06      26     336.3276                       
+  26      -108.739169359544    +1.4211e-12    +1.9489e-06      28     375.2162                       
+  27      -108.739169359545    +1.5064e-12    +2.7025e-06      30     353.8921                       
+  28      -108.739169359546    +2.7001e-12    +3.7741e-06      32     365.4745                       
+  29      -108.739169359548    +4.7180e-12    +4.4107e-06      34     351.3308                       
+  30      -108.739169359551    +5.1017e-12    +3.9231e-06      36     365.1174                       
+  31      -108.739169359553    +3.6238e-12    +3.3132e-06      10     355.8076                       
+  32      -108.739169359555    +3.7943e-12    +1.8089e-06      12     346.5365                       
+  33      -108.739169359555    +1.1511e-12    +1.7382e-06      14     354.4566                       
+  34      -108.739169359556    +6.8212e-13    +1.2927e-06      16     341.9128                       
+  35      -108.739169359556    +2.7001e-13    +7.5681e-07      18     341.2638                       
+  36      -108.739169359556    +1.4211e-14    +4.6485e-07      20     297.4561                       
+  37      -108.739169359556    +2.4158e-13    +3.3281e-07      22     369.0943                       
+  38      -108.739169359556    +2.8422e-14    +2.3850e-07      24     346.0223                       
+  39      -108.739169359556    +8.5265e-14    +2.0348e-07      26     366.6470                       
+  40      -108.739169359556    +5.6843e-14    +2.0111e-07      28     366.8774                       
+  41      -108.739169359556    +1.4211e-14    +2.0846e-07      30     360.5472                       
+  42      -108.739169359556    +2.8422e-14    +1.9487e-07      32     364.3586                       
+  43      -108.739169359556    +4.2633e-14    +1.7431e-07      34     342.0480                       
+  44      -108.739169359556    +2.8422e-14    +1.3511e-07      36     305.0357                       
+  45      -108.739169359556    +0.0000e+00    +1.0237e-07      10     298.9551                       
+  46      -108.739169359556    +6.9633e-13    +6.4271e-08      12     348.9371                       
+  47      -108.739169359556    +1.4211e-14    +5.0037e-08      14     388.7152                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 17057.716 seconds.
+
+
+===================================================================
+Selected CI Cycle 4
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 33.996 seconds (avg 16.998 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 32.5048 seconds (avg 16.2524 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 33.5368 seconds (avg 16.7684 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 32.5473 seconds (avg 16.2736 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  27067402
+  Variational added:                      2841004
+  Total variational determinants:         29908406
+  Perturbatively included:                0
+  Selection time:                         52.297 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840955676450      0.000       -108.840956080128
+   1      -108.637383042662      0.000       -108.637383568951
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29908406
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169372312    +1.0884e+02    +2.3637e-03       4     404.8208                       
+   1      -108.739169923722    +6.2434e-07    +3.0251e-04       6     384.9371                       
+   2      -108.739169933313    +1.0776e-08    +4.3407e-05       8     392.1428                       
+   3      -108.739169933557    +2.8481e-10    +8.1781e-06      10     377.9514                       
+   4      -108.739169933566    +1.0786e-11    +3.7156e-06      12     379.3832                       
+   5      -108.739169933568    +2.1032e-12    +1.5986e-06      14     366.0553                       
+   6      -108.739169933568    +4.2633e-13    +7.3837e-07      16     362.9072                       
+   7      -108.739169933568    +1.2790e-13    +4.1225e-07      18     400.9542                       
+   8      -108.739169933568    +8.5265e-14    +2.1626e-07      20     391.5274                       
+   9      -108.739169933568    +2.8422e-14    +1.3668e-07      22     372.2982                       
+  10      -108.739169933568    +5.6843e-14    +9.2491e-08      24     411.9271                       
+  11      -108.739169933568    +1.5632e-13    +7.4172e-08      26     398.6742                       
+  12      -108.739169933568    +4.2633e-14    +6.1058e-08      28     330.4430                       
+  13      -108.739169933568    +1.5632e-13    +5.5853e-08      30     329.5455                       
+  14      -108.739169933568    +9.9476e-14    +5.1891e-08      32     330.2240                       
+  15      -108.739169933568    +5.6843e-14    +5.3519e-08      34     333.0731                       
+  16      -108.739169933568    +5.6843e-14    +5.4693e-08      36     370.6757                       
+  17      -108.739169933568    +1.4211e-13    +5.4127e-08      10     398.0214                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 7099.457 seconds.
+
+
+===================================================================
+Selected CI Cycle 5
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 35.1497 seconds (avg 17.5749 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 35.3824 seconds (avg 17.6912 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 36.2532 seconds (avg 18.1266 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 35.7732 seconds (avg 17.8866 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29908406
+  Variational added:                      35025
+  Total variational determinants:         29943431
+  Perturbatively included:                0
+  Selection time:                         57.283 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956172657      0.000       -108.840956172752
+   1      -108.637383694481      0.000       -108.637383694764
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943431
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169936478    +1.0884e+02    +1.2739e-04       4     348.6660                       
+   1      -108.739169937594    +1.4655e-09    +1.1075e-05       6     387.1605                       
+   2      -108.739169937603    +1.1497e-11    +1.3922e-06       8     379.0062                       
+   3      -108.739169937603    +2.1316e-13    +4.5426e-07      10     395.4732                       
+   4      -108.739169937603    +5.6843e-14    +1.9731e-07      12     378.9873                       
+   5      -108.739169937603    +1.4211e-14    +8.9509e-08      14     382.4368                       
+   6      -108.739169937603    +7.1054e-14    +5.0864e-08      16     360.5533                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 2953.915 seconds.
+
+
+===================================================================
+Selected CI Cycle 6
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.1173 seconds (avg 17.0586 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 34.1283 seconds (avg 17.0642 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.4583 seconds (avg 17.2291 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 34.6346 seconds (avg 17.3173 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943431
+  Variational added:                      210
+  Total variational determinants:         29943641
+  Perturbatively included:                0
+  Selection time:                         52.675 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175575      0.000       -108.840956175575
+   1      -108.637383699631      0.000       -108.637383699631
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943641
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937632    +1.0884e+02    +1.4543e-05       4     320.6358                       
+   1      -108.739169937646    +1.8886e-11    +1.3721e-06       6     356.8838                       
+   2      -108.739169937646    +1.1369e-13    +2.2276e-07       8     419.0804                       
+   3      -108.739169937646    +2.8422e-14    +9.0169e-08      10     415.4576                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 1948.811 seconds.
+
+
+===================================================================
+Selected CI Cycle 7
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.605 seconds (avg 17.3025 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 35.2149 seconds (avg 17.6074 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 35.3372 seconds (avg 17.6686 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 35.8171 seconds (avg 17.9086 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943641
+  Variational added:                      4
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         56.766 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175622      0.000       -108.840956175622
+   1      -108.637383699670      0.000       -108.637383699670
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937646    +1.0884e+02    +5.5732e-06       4     325.2936                       
+   1      -108.739169937648    +2.6859e-12    +4.3737e-07       6     321.8672                       
+   2      -108.739169937648    +9.9476e-14    +1.0415e-07       8     409.3333                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 1438.310 seconds.
+
+
+===================================================================
+Selected CI Cycle 8
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.7509 seconds (avg 17.3755 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 35.5054 seconds (avg 17.7527 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 36.2789 seconds (avg 18.1394 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 35.4672 seconds (avg 17.7336 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         54.926 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175622      0.000       -108.840956175622
+   1      -108.637383699673      0.000       -108.637383699673
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937637    +1.0884e+02    +4.9816e-08       4     450.8003                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 861.554 seconds.
+
+
+===================================================================
+Selected CI Cycle 9
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 35.8137 seconds (avg 17.9069 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 36.2441 seconds (avg 18.1221 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 35.3738 seconds (avg 17.6869 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 36.5002 seconds (avg 18.2501 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         55.535 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175619      0.000       -108.840956175619
+   1      -108.637383699655      0.000       -108.637383699655
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937642    +1.0884e+02    +3.3938e-08       4     374.8231                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 726.176 seconds.
+
+
+===================================================================
+Selected CI Cycle 10
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.6149 seconds (avg 17.3075 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 34.6121 seconds (avg 17.306 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.7571 seconds (avg 17.3786 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 34.9901 seconds (avg 17.4951 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         54.009 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175622      0.000       -108.840956175622
+   1      -108.637383699663      0.000       -108.637383699663
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937641    +1.0884e+02    +2.9595e-08       4     356.5391                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 715.843 seconds.
+
+
+===================================================================
+Selected CI Cycle 11
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 33.8652 seconds (avg 16.9326 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 35.273 seconds (avg 17.6365 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.4121 seconds (avg 17.206 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 35.5895 seconds (avg 17.7947 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         53.506 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175620      0.000       -108.840956175620
+   1      -108.637383699661      0.000       -108.637383699661
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937637    +1.0884e+02    +2.9970e-08       4     366.1868                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 748.604 seconds.
+
+
+===================================================================
+Selected CI Cycle 12
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 33.8689 seconds (avg 16.9345 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 35.434 seconds (avg 17.717 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.4875 seconds (avg 17.2437 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 35.7766 seconds (avg 17.8883 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         53.945 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175614      0.000       -108.840956175614
+   1      -108.637383699660      0.000       -108.637383699660
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937636    +1.0884e+02    +2.8455e-08       4     375.7222                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 747.853 seconds.
+
+
+===================================================================
+Selected CI Cycle 13
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 35.0067 seconds (avg 17.5034 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 34.881 seconds (avg 17.4405 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.9745 seconds (avg 17.4873 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 34.5285 seconds (avg 17.2642 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         53.377 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175616      0.000       -108.840956175616
+   1      -108.637383699655      0.000       -108.637383699655
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937642    +1.0884e+02    +2.8925e-08       4     388.3559                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 792.787 seconds.
+
+
+===================================================================
+Selected CI Cycle 14
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.8954 seconds (avg 17.4477 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 34.7501 seconds (avg 17.375 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.6953 seconds (avg 17.3476 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 35.2336 seconds (avg 17.6168 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         53.434 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175615      0.000       -108.840956175615
+   1      -108.637383699668      0.000       -108.637383699668
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937643    +1.0884e+02    +3.0652e-08       4     405.9717                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 813.250 seconds.
+
+
+===================================================================
+Selected CI Cycle 15
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.9941 seconds (avg 17.497 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 34.9936 seconds (avg 17.4968 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.8711 seconds (avg 17.4355 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 34.5955 seconds (avg 17.2977 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         52.932 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175615      0.000       -108.840956175615
+   1      -108.637383699671      0.000       -108.637383699671
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937642    +1.0884e+02    +3.6549e-08       4     420.0657                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 825.483 seconds.
+
+
+===================================================================
+Selected CI Cycle 16
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.1983 seconds (avg 17.0992 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 34.4362 seconds (avg 17.2181 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 36.1804 seconds (avg 18.0902 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 33.9626 seconds (avg 16.9813 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         55.724 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175616      0.000       -108.840956175616
+   1      -108.637383699667      0.000       -108.637383699667
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937642    +1.0884e+02    +4.1596e-08       4     415.7642                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 849.604 seconds.
+
+
+===================================================================
+Selected CI Cycle 17
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 33.9584 seconds (avg 16.9792 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 35.3726 seconds (avg 17.6863 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.4573 seconds (avg 17.2286 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 35.4703 seconds (avg 17.7351 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         54.366 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175618      0.000       -108.840956175618
+   1      -108.637383699667      0.000       -108.637383699667
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937637    +1.0884e+02    +4.2574e-08       4     421.0160                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 850.323 seconds.
+
+
+===================================================================
+Selected CI Cycle 18
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.6306 seconds (avg 17.3153 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 34.7352 seconds (avg 17.3676 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.7321 seconds (avg 17.366 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 35.1069 seconds (avg 17.5534 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         54.391 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175618      0.000       -108.840956175618
+   1      -108.637383699655      0.000       -108.637383699655
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937640    +1.0884e+02    +4.1553e-08       4     438.3900                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 878.437 seconds.
+
+
+===================================================================
+Selected CI Cycle 19
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.034 seconds (avg 17.017 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 35.0888 seconds (avg 17.5444 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.5578 seconds (avg 17.2789 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 35.591 seconds (avg 17.7955 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         53.751 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175617      0.000       -108.840956175617
+   1      -108.637383699664      0.000       -108.637383699664
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937640    +1.0884e+02    +4.3917e-08       4     455.8165                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 906.043 seconds.
+
+
+===================================================================
+Selected CI Cycle 20
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.6522 seconds (avg 17.3261 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 34.7491 seconds (avg 17.3746 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.9542 seconds (avg 17.4771 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 35.318 seconds (avg 17.659 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         54.848 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175618      0.000       -108.840956175618
+   1      -108.637383699661      0.000       -108.637383699661
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937642    +1.0884e+02    +4.1615e-08       4     465.3007                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 925.327 seconds.
+
+
+===================================================================
+Selected CI Cycle 21
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.4851 seconds (avg 17.2425 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 34.7083 seconds (avg 17.3542 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.753 seconds (avg 17.3765 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 35.0069 seconds (avg 17.5035 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         54.049 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175616      0.000       -108.840956175616
+   1      -108.637383699667      0.000       -108.637383699667
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937644    +1.0884e+02    +4.3316e-08       4     460.0904                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 950.852 seconds.
+
+
+===================================================================
+Selected CI Cycle 22
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 33.9635 seconds (avg 16.9818 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 34.5745 seconds (avg 17.2872 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 35.5393 seconds (avg 17.7696 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 34.4669 seconds (avg 17.2334 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         54.983 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175616      0.000       -108.840956175616
+   1      -108.637383699672      0.000       -108.637383699672
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937643    +1.0884e+02    +4.1225e-08       4     464.0700                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 948.741 seconds.
+
+
+===================================================================
+Selected CI Cycle 23
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.7534 seconds (avg 17.3767 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 34.7581 seconds (avg 17.379 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.986 seconds (avg 17.493 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 35.1947 seconds (avg 17.5974 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         53.472 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175616      0.000       -108.840956175616
+   1      -108.637383699670      0.000       -108.637383699670
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937642    +1.0884e+02    +4.0470e-08       4     474.5913                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 943.925 seconds.
+
+
+===================================================================
+Selected CI Cycle 24
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.5417 seconds (avg 17.2709 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 34.8743 seconds (avg 17.4372 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.9175 seconds (avg 17.4587 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 35.0177 seconds (avg 17.5088 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         53.544 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175618      0.000       -108.840956175618
+   1      -108.637383699666      0.000       -108.637383699666
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937644    +1.0884e+02    +3.9116e-08       4     498.6917                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 1006.543 seconds.
+
+
+===================================================================
+Selected CI Cycle 25
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.0239 seconds (avg 17.012 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 35.3954 seconds (avg 17.6977 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.4177 seconds (avg 17.2088 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 35.435 seconds (avg 17.7175 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         53.408 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175616      0.000       -108.840956175616
+   1      -108.637383699671      0.000       -108.637383699671
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937641    +1.0884e+02    +3.8308e-08       4     483.0741                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 961.638 seconds.
+
+
+===================================================================
+Selected CI Cycle 26
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 35.0537 seconds (avg 17.5269 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 35.3457 seconds (avg 17.6728 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.2749 seconds (avg 17.1374 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 34.9952 seconds (avg 17.4976 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         53.511 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175616      0.000       -108.840956175616
+   1      -108.637383699666      0.000       -108.637383699666
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937643    +1.0884e+02    +3.7114e-08       4     479.9175                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 956.923 seconds.
+
+
+===================================================================
+Selected CI Cycle 27
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.972 seconds (avg 17.486 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 35.1478 seconds (avg 17.5739 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 34.4422 seconds (avg 17.2211 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 34.6426 seconds (avg 17.3213 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         53.600 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175615      0.000       -108.840956175615
+   1      -108.637383699671      0.000       -108.637383699671
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937644    +1.0884e+02    +3.6416e-08       4     488.3186                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 970.351 seconds.
+
+
+===================================================================
+Selected CI Cycle 28
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.991 seconds (avg 17.4955 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 34.8221 seconds (avg 17.4111 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 35.2581 seconds (avg 17.6291 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 34.8829 seconds (avg 17.4415 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         53.311 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175614      0.000       -108.840956175614
+   1      -108.637383699674      0.000       -108.637383699674
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937646    +1.0884e+02    +3.5813e-08       4     522.6839                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 1021.425 seconds.
+
+
+===================================================================
+Selected CI Cycle 29
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.5556 seconds (avg 17.2778 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 34.924 seconds (avg 17.462 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 35.0764 seconds (avg 17.5382 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 34.9638 seconds (avg 17.4819 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Initial # of variational determinants:  29943645
+  Variational added:                      0
+  Total variational determinants:         29943645
+  Perturbatively included:                0
+  Selection time:                         53.603 s
+
+==============================================================
+Root            E (CI) [Eh]   S^2 (CI)   E (CI) + E (PT2) [Eh]
+--------------------------------------------------------------
+   0      -108.840956175613      0.000       -108.840956175613
+   1      -108.637383699679      0.000       -108.637383699679
+==============================================================
+
+Davidson-Liu solver configuration:
+  Size of the space:        29943645
+  Number of roots:          2
+  Maximum size of subspace: 36
+  Size of collapsed space:  8
+  Energy convergence:       1e-11
+  Residual convergence:     5e-08
+  Maximum iterations:       250
+
+=====================================================================================================
+Iter                    ⟨E⟩        max(ΔE)         max(r)   basis     time (s)                   note
+-----------------------------------------------------------------------------------------------------
+   0      -108.739169937646    +1.0884e+02    +3.5263e-08       4     492.1022                       
+=====================================================================================================
+
+Davidson-Liu solver converged in 983.640 seconds.
+
+Selected CI converged in 29 cycles.
+
+===================================================================
+Final Selected CI Cycle
+===================================================================
+Algorithm: hbci
+  var_threshold = 1.220703125e-07
+  pt2_threshold = 1.220703125e-07
+Thread 0 processed 2 batches, found 0 new determinants in 34.7591 seconds (avg 17.3796 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 35.004 seconds (avg 17.502 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 35.1014 seconds (avg 17.5507 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 34.7224 seconds (avg 17.3612 s/batch, 0.000000 dets/s)
+
+Summary of selection:
+  Variational added:     0
+  Perturbative included: 0
+  Total determinants:    29943645
+  Selection time:        53.453 s
+
+=====================================================================================
+Root           E (var) [Eh]   S^2 (var)          E (var') [Eh]      E (var'+PT2) [Eh]
+-------------------------------------------------------------------------------------
+   0      -108.840956175613       0.000      -108.840956175613      -108.840956175613
+   1      -108.637383699678       0.000      -108.637383699678      -108.637383699678
+=====================================================================================
+Thread 0 processed 2 batches, found 0 new determinants in 10.6495 seconds (avg 5.32477 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 10.7781 seconds (avg 5.38904 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 10.8912 seconds (avg 5.4456 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 10.9392 seconds (avg 5.46961 s/batch, 0.000000 dets/s)
+Thread 0 processed 2 batches, found 0 new determinants in 15.1776 seconds (avg 7.58878 s/batch, 0.000000 dets/s)
+Thread 1 processed 2 batches, found 0 new determinants in 15.4223 seconds (avg 7.71115 s/batch, 0.000000 dets/s)
+Thread 2 processed 2 batches, found 0 new determinants in 15.4744 seconds (avg 7.73721 s/batch, 0.000000 dets/s)
+Thread 3 processed 2 batches, found 0 new determinants in 15.628 seconds (avg 7.81402 s/batch, 0.000000 dets/s)
+Finished singlet-Ag-1.2207031e-07.json 29943645 [-108.84095617561326, -108.63738369967841] [5.982381123022523e-10, 7.94538682982613e-10]
