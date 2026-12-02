@@ -8,7 +8,7 @@ The archived failures occurred before the first Hamiltonian application in HBCI 
 |---:|---:|---:|---|---:|---:|
 | [1.70](R-1.70/results.json) | 19,476,740 | 1.16e-11 | cycle 4 converged | 2.22e-15 | 3.84e-12 |
 | [1.80](R-1.80/results.json) | 26,963,421 | 1.48e-11 | cycle 4 converged | 1.78e-15 | 2.26e-12 |
-| [2.50](R-2.50/results.json) | 22,610,740 | 1.06e-11 | cycle 4 in progress | 1.44e-15 | pending |
+| [2.50](R-2.50/results.json) | 22,610,740 | 1.06e-11 | cycle 4 converged | 1.44e-15 | 1.58e-12 |
 | [4.00](R-4.00/results.json) | 22,202,925 | 1.42e-11 | cycle 3 in progress | pending | pending |
 
 At cycle 4 the driver also applies NumPy's original reduced QR and unblocked overlap check to the same fresh guesses, with the production basis strides. It then resets the basis before calling the PR solver. At the first Hamiltonian application of each cycle the observer independently sums the two-column Gram matrix using extended-precision products in chunks and compensated combination of the chunk sums. The replay records the first successful physical Hamiltonian application and both converged cycle-4 variational energies. Energy differences use the original campaign's cycle-4 energies printed to 12 decimal places in the following cycle's selection table. The tight replay stops after this Davidson block.
