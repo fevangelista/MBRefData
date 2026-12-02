@@ -12,10 +12,9 @@ from forte2.orbitals.orbital_overlap import mo_overlap
 from grid import settings, target
 
 root = Path(__file__).resolve().parent
-parent = root.parent / "all-electron-FCI"
+parent = root
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--epsilon", type=float, help="Use a common survey threshold instead of qualified roots")
-parser.add_argument("--buffer", action="store_true", help="Inspect the additional four-root singlet calculations")
 parser.add_argument("--transport", action="store_true", help="Compare CI character in matching Löwdin-orthogonalized atom-centered AOs")
 parser.add_argument("--output", type=Path, required=True)
 args = parser.parse_args()
@@ -66,7 +65,7 @@ def overlap(left,right,M):
 
 
 def roots_at(r,sector):
-    point=root/("diagnostics" if args.buffer else "full")/f"R-{r:.2f}"
+    point=root/f"R-{r:.2f}"
     eps=args.epsilon
     if eps is None:
         index=point/"results.json"
@@ -93,7 +92,6 @@ distances=settings["distances_angstrom"]
 systems=[basis_at(r) for r in distances]
 rows=[]
 for i,(r0,r1) in enumerate(zip(distances,distances[1:])):
-    if args.buffer and (r0,r1) not in [(0.8,0.9),(1.05,1.1)]: continue
     a,ca=systems[i]; b,cb=systems[i+1]
     if args.transport:
         # For square C with Cᵀ S C = I, its orthogonal polar factor equals S^(1/2) C.

@@ -19,20 +19,19 @@ from types import SimpleNamespace
 from grid import settings as options, screening_target
 
 root = Path(__file__).resolve().parent
-parent = root.parent / "all-electron-FCI"
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("space", choices=["calibration", "validation", "full"])
+parser.add_argument("space", choices=["full"])
 parser.add_argument("r", type=float, choices=options["distances_angstrom"])
 parser.add_argument("sector", choices=[s["label"] for s in options["states"]])
 parser.add_argument("epsilon", type=float)
 parser.add_argument("--tight-pt2-copy",action="store_true",help="Archive a stricter recomputation alongside the original threshold")
-parser.add_argument("--buffer-roots", type=int, choices=[3, 4, 5],
+parser.add_argument("--buffer-roots", type=int, choices=[4],
                     help="Run a separate wide-guess diagnostic with extra roots")
 args = parser.parse_args()
-point = root / args.space / f"R-{args.r:.2f}"
+point = root / f"R-{args.r:.2f}"
 out_dir = point
 if args.buffer_roots:
-    out_dir = root/"diagnostics"/point.name if args.space=="full" else point/"buffered"
+    out_dir = point/"four-root"
 out_dir.mkdir(exist_ok=True, parents=True)
 suffix = "-pt2" if args.tight_pt2_copy else ""
 file = out_dir / f"{args.sector}-{args.epsilon:.8g}{suffix}.json"
@@ -41,7 +40,7 @@ lock = file.with_suffix(".lock").open("a")
 fcntl.flock(lock, fcntl.LOCK_EX)
 if file.exists():
     raise SystemExit(0)
-archive = (parent / point.name if args.space == "full" else point) / "hamiltonian.npz"
+archive = point / "hamiltonian.npz"
 target = next(s for s in options["states"] if s["label"] == args.sector)
 state = State(nel=14, multiplicity=target["multiplicity"], ms=target["ms"],
               symmetry=target["irrep_index"], symmetry_label=target["irrep"])

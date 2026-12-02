@@ -26,15 +26,9 @@ def read_json(path, default=None):
 
 
 def host_grid(root, host):
-    grid = read_json(root.parent / "all-electron-FCI/input.json")
+    distances = read_json(root / "input.json")["distances_angstrom"]
     owners = read_json(root / ".cluster/owners.json", {})
-    delegated = {float(r) for r,h in owners.items() if h == HOSTS[1]}
-    recovery = read_json(root / ".cluster/recovery.json", {})
-    primary_extra = set(map(float, recovery.get("primary_extension_distances", [])))
-    original = set(grid["distances_angstrom"])
-    if host == HOSTS[0]:
-        return sorted((original - delegated) | primary_extra)
-    return sorted((set(grid["additional_hbci_distances_angstrom"]) - primary_extra) | delegated)
+    return [r for r in distances if owners.get(f"{r:.2f}", HOSTS[0]) == host]
 
 
 def tail(path, size=8000):
@@ -67,43 +61,23 @@ def jobs_on_host(root):
     for proc in Path("/proc").glob("[0-9]*"):
         try:
             args = (proc/"cmdline").read_bytes().decode(errors="replace").split("\0")
-            scripts = {"threshold.py", "precision_fci.py", "singlet_spectrum.py", "calibrate_fci.py"}
-            i = next((i for i,a in enumerate(args) if a.rsplit("/",1)[-1] in scripts), None)
+            i = next((i for i,a in enumerate(args) if Path(a).name == "threshold.py"), None)
             if i is None or not Path(args[0]).name.startswith("python"):
                 continue
-            script=Path(args[i])
+            script = Path(args[i])
             if not script.is_absolute():
-                script=Path(os.readlink(proc/"cwd"))/script
-            if script.parent not in (root,root/"validation"):
+                script = Path(os.readlink(proc/"cwd")) / script
+            if script.parent != root:
                 continue
-            eps=None
-            buffered=False
-            if script.name=="threshold.py":
-                space, r, sector, raw_eps = args[i+1:i+5]
-                eps=float(raw_eps)
-                buffered = "--buffer-roots" in args
-                folder = root/space/f"R-{float(r):.2f}"
-                if buffered:
-                    folder = root/"diagnostics"/folder.name if space == "full" else folder/"buffered"
-                name = f"{sector}-{eps:.8g}" + ("-pt2" if "--tight-pt2-copy" in args else "")
-                log = folder/(name+".out")
-                kind=("full" if space=="full" else "reduced")+" "+("4 roots" if buffered else "2 roots")
-            elif script.name=="singlet_spectrum.py":
-                space,r="validation",4.0
-                sector="triplet-B1u" if "--triplet" in args else "singlet-Ag"
-                log=root/space/"R-4.00"/("triplet-spectrum.out" if "--triplet" in args else "singlet-spectrum.out")
-                kind="exact FCI 4 roots"
-            else:
-                if script.name=="precision_fci.py":
-                    space,r=args[i+1:i+3]
-                    filename="fci-tight.out"
-                else:
-                    r=args[i+1]
-                    space="validation" if "--validation" in args else "calibration"
-                    filename="fci.out"
-                sector="both sectors"
-                log=root/space/f"R-{float(r):.2f}"/filename
-                kind="exact FCI control"
+            space, r, sector, raw_eps = args[i+1:i+5]
+            eps = float(raw_eps)
+            buffered = "--buffer-roots" in args
+            folder = root / f"R-{float(r):.2f}"
+            if buffered:
+                folder = folder / "four-root"
+            name = f"{sector}-{eps:.8g}" + ("-pt2" if "--tight-pt2-copy" in args else "")
+            log = folder / (name+".out")
+            kind = "four-root HBCI" if buffered else "two-root HBCI"
             # Another coordinator can wait on the same calculation's file lock.
             if "lock" in (proc/"wchan").read_text():
                 continue
@@ -117,9 +91,9 @@ def jobs_on_host(root):
 
 
 def rank_checks(root, distance):
-    point = root/"diagnostics"/f"R-{distance:.2f}"
+    point = root/f"R-{distance:.2f}"/"four-root"
     checks = {}
-    for name in ("initial-comparison.json", "results.json", "triplet-rank-check.json"):
+    for name in ("singlet-rank-check.json", "triplet-rank-check.json"):
         check = read_json(point/name, {})
         if "rank_confirmed" in check:
             checks[check["sector"]] = check
@@ -127,7 +101,7 @@ def rank_checks(root, distance):
 
 
 def sector_status(root, distance, sector, target, jobs, check, failures):
-    point = root/"full"/f"R-{distance:.2f}"
+    point = root/f"R-{distance:.2f}"
     fit = read_json(point/(sector+"-fit.json"), {})
     current = fit.get("target_Eh") == target
     fitted = fit.get("fits", []) if current else []
@@ -182,25 +156,19 @@ def collect(root, host, target, live):
     for r in host_grid(root,host):
         checks = rank_checks(root,r)
         blocks = [sector_status(root,r,s,target,jobs,checks.get(s),failures) for s in SECTORS]
-        points.append(dict(r=r,host=host,sectors=blocks))
+        points.append(dict(r=r,host=host if live else "",sectors=blocks))
     available = None
     if live:
         mem = Path("/proc/meminfo").read_text()
         available = round(int(re.search(r"MemAvailable:\s+(\d+)",mem)[1])/1024**2)
-    controls = read_json(root/"calibration/results.json",{})
-    validation = read_json(root/"validation/results.json",{})
     return dict(host=host,points=points,jobs=jobs,when=time.time(),live=live,
-                load=round(os.getloadavg()[0],1) if live else None,free=available,
-                calibration=sum(len(b["fits"]) for b in controls.get("controls",[]) if b.get("qualified"))
-                if controls.get("target_Eh",float("inf"))<=target else None,
-                validation=sum(bool(s["within_target"]) for s in validation.get("states",[]))
-                if validation.get("target_Eh",float("inf"))<=target else None)
+                load=round(os.getloadavg()[0],1) if live else None,free=available)
 
 
 def remote(host,target):
     cmd=["ssh","-o","BatchMode=yes","-o","ConnectTimeout=7","-o","ServerAliveInterval=5",
-         "-o","ServerAliveCountMax=1",host,"python3","-","--collect",host,"--target",str(target)]
-    result=subprocess.run(cmd,input=SCRIPT.read_bytes(),capture_output=True,timeout=25)
+         "-o","ServerAliveCountMax=1",host,"python3",str(Path("MBRefData-runs")/DATASET/"monitor.py"),"--collect",host,"--target",str(target)]
+    result=subprocess.run(cmd,capture_output=True,timeout=25)
     if result.returncode:
         lines=result.stderr.decode(errors="replace").strip().splitlines()
         raise RuntimeError(lines[-1] if lines else f"SSH exited {result.returncode}")
@@ -233,7 +201,7 @@ def table_row(p,wide):
         eps=min((j["eps"] for j in s["active"]),default=s["eps"])
         u="/".join(number(x)+("?" if i==1 and s["rank_check"] is False else "") for i,x in enumerate(s["u"]))
         pieces.append(f"{status:<10} {epsilon(eps):>7} {u:>13}" if wide else f"{status:<10} {u:>13}")
-    return f"{p['r']:>4.2f}  {p['host'][-4:]}   "+"  │  ".join(pieces)
+    return f"{p['r']:>4.2f}  {p['host'][-4:] if p['host'] else '   —'}   "+"  │  ".join(pieces)
 
 
 def header_row(wide):
@@ -302,11 +270,6 @@ class Monitor:
         n=sum(sum(s["passed"]) for p in self.points() for s in p["sectors"])
         return f"N₂  ·  6-31G HBCI     {n}/{self.total} qualified     target {self.target*1e6:.2f} µEh"
 
-    def controls(self):
-        a=self.data[HOSTS[0]]["calibration"]
-        b=self.data[HOSTS[1]]["validation"]
-        return f"Exact controls   calibration {a if a is not None else '—'}/8    4.00 Å validation {b if b is not None else '—'}/4"
-
     def close(self):
         self.pool.shutdown(wait=False)
 
@@ -317,7 +280,6 @@ def snapshot(m):
     m.poll()
     print(m.headline())
     for h in HOSTS: print(host_line(m.data[h]))
-    print(m.controls(),"\n")
     print(header_row(True),"   uncertainties in µEh")
     for p in m.points(): print(table_row(p,True))
     print("\nActive calculations")
@@ -365,7 +327,6 @@ def interactive(stdscr,m,interval):
         for i,host in enumerate(HOSTS):
             d=m.data[host]
             put(i+1,host_line(d),colors.get("warn",0) if d.get("error") else 0)
-        put(3,m.controls())
         wide=w>=86
         put(5,header_row(wide),curses.A_BOLD)
         height=1 if expanded else max(1,h-14)

@@ -1,4 +1,4 @@
-"""Run a halving sequence, validate it on exact controls and apply it to the curve."""
+"""Refine full-basis HBCI thresholds and fit the production curve."""
 import concurrent.futures
 import json
 import os
@@ -7,12 +7,10 @@ import subprocess
 import sys
 import numpy as np
 
-from grid import settings, target, control_target, screening_target, uncertainty_multiplier
+from grid import settings, target, screening_target, uncertainty_multiplier
 
 root = Path(__file__).resolve().parent
-parent = root.parent / "all-electron-FCI"
 sectors = [s["label"] for s in settings["states"]]
-anchors = [1.10, 2.10]
 epsilons = [0.002 * 0.5**i for i in range(23)]
 
 def write(file, obj):
@@ -21,9 +19,9 @@ def write(file, obj):
     tmp.replace(file)
 
 def solve(space, r, sector, epsilon, strict=False, buffer_roots=None):
-    point = root / space / f"R-{r:.2f}"
+    point = root / f"R-{r:.2f}"
     if buffer_roots:
-        point = root/"diagnostics"/point.name if space=="full" else point/"buffered"
+        point = point/"four-root"
     point.mkdir(parents=True, exist_ok=True)
     stem = f"{sector}-{epsilon:.8g}"
     base = point / (stem+".json")
@@ -93,23 +91,16 @@ def fits(records, sector, level, limit=target):
 
 def block(job, space, minimum, factor, cached_only=False):
     r,sector=job
-    point=root/space/f"R-{r:.2f}"
-    limit=target if space=="full" else control_target
+    point=root/f"R-{r:.2f}"
+    limit=target
     # Resume production at the tightest contiguous level already measured.
     last_cached=-1
-    if space=="full":
-        for index,eps in enumerate(epsilons):
-            stem=f"{sector}-{eps:.8g}"
-            if not any((point/(stem+suffix)).exists() for suffix in (".json","-pt2.json")):
-                break
-            last_cached=index
+    for index,eps in enumerate(epsilons):
+        stem=f"{sector}-{eps:.8g}"
+        if not any((point/(stem+suffix)).exists() for suffix in (".json","-pt2.json")):
+            break
+        last_cached=index
     records=[]
-    truth=None
-    if space=="calibration":
-        exact_file=point/"exact-tight.json"
-        if not exact_file.exists():
-            exact_file=point/"exact.json"
-        truth=json.loads(exact_file.read_text())[sector]
     for index,eps in enumerate(epsilons):
         if cached_only and index>last_cached: return None
         q=solve(space,r,sector,eps)
@@ -119,19 +110,12 @@ def block(job, space, minimum, factor, cached_only=False):
             continue
         estimates=fits(records,sector,factor,limit)
         # Refresh a loose historical PT2 sum once the variational fit is near the target.
-        if not cached_only and eps<=minimum and (space!="full" or max(s["fit_stability_Eh"] for s in estimates)<=5*limit):
+        if not cached_only and eps<=minimum and max(s["fit_stability_Eh"] for s in estimates)<=5*limit:
             for j in range(len(records)-5,len(records)):
                 if records[j]["pt2_screening_change_Eh"]>screening_target:
                     records[j]=solve(space,r,sector,records[j]["epsilon_var"],strict=True)
             estimates=fits(records,sector,factor,limit)
-        if truth:
-            for s,exact,residual in zip(estimates,truth["E_FCI_Eh"],truth["residual_Eh"]):
-                s["exact_total_Eh"]=exact
-                s["error_vs_FCI_Eh"]=s["extrapolated_total_Eh"]-exact
-                s["exact_residual_Eh"]=residual
         ok=all(s["diagnostics_pass"] for s in estimates) and eps<=minimum
-        if truth:
-            ok &= all(abs(s["error_vs_FCI_Eh"])+s["exact_residual_Eh"]<limit for s in estimates)
         out=dict(space=space, distance_angstrom=r, sector=sector, qualified=bool(ok),
                  epsilon_var=eps, target_Eh=limit, pt2_screening_target_Eh=screening_target,
                  uncertainty_multiplier=factor, levels=[v["epsilon_var"] for v in records],
@@ -145,17 +129,7 @@ def phase(space, jobs, minimum, factor, workers):
         tasks=[pool.submit(block,j,space,minimum,factor) for j in jobs]
         return [f.result() for f in concurrent.futures.as_completed(tasks)]
 
-def calibrate(workers):
-    controls=phase("calibration",[(r,s) for r in anchors for s in sectors],0.002,uncertainty_multiplier,workers)
-    protocol=dict(minimum_refinement_to_epsilon=min(b["epsilon_var"] for b in controls),
-                  calibrated_fit_multiplier=uncertainty_multiplier,target_Eh=control_target,
-                  pt2_screening_target_Eh=screening_target,controls=controls)
-    write(root/"calibration"/"results.json",protocol)
-    return protocol
-
 if __name__=="__main__":
     workers=int(os.environ.get("HBCI_WORKERS","2"))
-    protocol=calibrate(workers)
-    distances=anchors+[r for r in settings["distances_angstrom"] if r not in anchors]
-    phase("full",[(r,s) for r in distances for s in sectors],
-          protocol["minimum_refinement_to_epsilon"],uncertainty_multiplier,workers)
+    jobs=[(r,s) for r in settings["distances_angstrom"] for s in sectors]
+    phase("full",jobs,settings["minimum_refinement_to_epsilon"],uncertainty_multiplier,workers)
