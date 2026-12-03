@@ -1,3 +1,3 @@
-# C₂ HBCI calibration at 1.25 Å
+# C₂ HBCI at 1.25 Å
 
-[Comparison to FCI](results.json) · [Input Hamiltonian and geometry](../../all-electron-FCI/curve/R-1.25/) · [Protocol](../README.md)
+[Term energies and qualification](results.json) · [Hamiltonian and coordinates](../../all-electron-FCI/curve/R-1.25/) · [Method](../README.md)
