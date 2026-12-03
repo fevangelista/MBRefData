@@ -28,6 +28,18 @@ def evaluate(r, floor):
         return None
     for row in rows:
         if "assigned" in row:
+            # Use angular character and approximate spin for identification. Check
+            # final spin purity separately so a slightly contaminated lower root
+            # cannot be skipped in favor of a higher singlet.
+            row["assigned"]={}
+            for term,label,angular,rank in (("X","Ag",0,0),("Bprime","Ag",0,1),
+                    ("Delta","Ag",2,0),("Pi","B2u",1,0),
+                    ("Pi_partner","B3u",1,0),("Delta_partner","B1g",2,0)):
+                block=row["blocks"][label]
+                indices=[i for i,(w,s2) in enumerate(zip(block["angular_weights"],block["spin_squared"]))
+                         if w.get(str(angular),0)>=0.90 and abs(s2)<0.02]
+                if len(indices)>rank:
+                    row["assigned"][term]=dict(irrep=label,index=indices[rank])
             continue
         if r != 1.25:
             return None
@@ -62,11 +74,13 @@ def evaluate(r, floor):
         fit=intercept(slice(-4,None))
         spread=max(abs(fit-intercept(sl)) for sl in (slice(-3,None),slice(None,-1)))
         states[term]=dict(total_energy_Eh=fit,estimated_uncertainty_Eh=4*(spread+max(screen)),
-                          corrected_Eh=e[-1]+p[-1],irrep=location["irrep"],rank=i+1)
+                          corrected_Eh=e[-1]+p[-1],irrep=location["irrep"],rank=i+1,
+                          spin_squared=block["spin_squared"][i])
+    spin_pass=all(abs(s["spin_squared"])<1e-5 for s in states.values())
     for term in ("Pi","Delta"):
         partner=states.pop(term+"_partner")
         states[term]["partner_splitting_Eh"]=abs(partner["total_energy_Eh"]-states[term]["total_energy_Eh"])
-    intrinsic=rows[-1]["epsilon"]<=floor and all(s["estimated_uncertainty_Eh"]<target and
+    intrinsic=spin_pass and rows[-1]["epsilon"]<=floor and all(s["estimated_uncertainty_Eh"]<target and
               s.get("partner_splitting_Eh",0)<target for s in states.values())
     for term,s in states.items():
         if terms[term] in ref:

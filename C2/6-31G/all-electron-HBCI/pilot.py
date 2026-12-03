@@ -74,7 +74,7 @@ for label,(irrep,count) in cfg["roots"].items():
         found={}
         for term,angular,rank in required[label]:
             candidates=[i for i,(w,s2) in enumerate(zip(block["angular_weights"],block["spin_squared"]))
-                        if w.get(str(angular),0)>=0.9 and abs(s2)<1e-5]
+                        if w.get(str(angular),0)>=0.9 and abs(s2)<0.02]
             if len(candidates)>rank:
                 found[term]={"irrep":label,"index":candidates[rank]}
         if len(found)==len(required[label]):
