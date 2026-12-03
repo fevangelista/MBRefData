@@ -13,6 +13,10 @@ target = 1e-6
 def name(r):
     return "R-" + (f"{r:.2f}" if round(r,2)==r else f"{r:.3f}")
 
+def reference_energies(r):
+    ham=json.loads((fci/name(r)/"hamiltonian.json").read_text())
+    return dict(nuclear_repulsion_Eh=ham["nuclear_repulsion_Eh"],rhf_total_energy_Eh=ham["RHF_Eh"])
+
 def evaluate(r, floor):
     folder = root/name(r)
     ref = json.loads((fci/name(r)/"results.json").read_text())["states"]
@@ -87,6 +91,6 @@ def evaluate(r, floor):
             s["minus_FCI_Eh"]=s["total_energy_Eh"]-ref[terms[term]]["total_energy_Eh"]
             s["corrected_minus_FCI_Eh"]=s["corrected_Eh"]-ref[terms[term]]["total_energy_Eh"]
     passed=intrinsic and all(max(abs(s.get("minus_FCI_Eh",0)),abs(s.get("corrected_minus_FCI_Eh",0)))<target for s in states.values())
-    return dict(distance_angstrom=r,qualified=passed,eligible_before_FCI_check=intrinsic,
+    return dict(distance_angstrom=r,**reference_energies(r),qualified=passed,eligible_before_FCI_check=intrinsic,
                 epsilon=rows[-1]["epsilon"],thresholds=[row["epsilon"] for row in rows],
                 states={terms[t]:s for t,s in states.items()})

@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 import numpy as np
 
+from protocol import reference_energies
+
 root=Path(__file__).resolve().parent
 if any("qualified" in json.loads(p.read_text()) for p in root.glob("R-*/results.json")):
     raise SystemExit("The full campaign index is maintained by campaign.py.")
@@ -32,6 +34,7 @@ for folder in sorted(root.glob("R-*")):
         states[term]=state
     point=dict(distance_angstrom=records[0]["distance_angstrom"],status="calibration",
                selection_thresholds=[r["epsilon"] for r in records],rank_comparisons=states)
+    point.update(reference_energies(point["distance_angstrom"]))
     (folder/"results.json").write_text(json.dumps(point,indent=2)+"\n")
     points.append(point)
 (root/"results.json").write_text(json.dumps(dict(method="HBCI calibration",qualified_reference_energies=0,points=points),indent=2)+"\n")

@@ -77,6 +77,6 @@ for mult in cfg["multiplicities"]:
     assert abs(by_label["B1"]-by_label["B2"])<1e-8
     for label,term in [("A1","Sigma+"),("B1","Pi")]:
         terms.append(dict(multiplicity=mult,term=term,irrep=label,total_energy_Eh=by_label[label]))
-data=dict(distance_angstrom=r,terms=terms,components=rows,RHF_Eh=float(hf.E),forte2_revision=revision,numpy=np.__version__,host=socket.gethostname(),hamiltonian_sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
+data=dict(distance_angstrom=r,nuclear_repulsion_Eh=float(ints.E),rhf_total_energy_Eh=float(hf.E),terms=terms,components=rows,RHF_Eh=float(hf.E),forte2_revision=revision,numpy=np.__version__,host=socket.gethostname(),hamiltonian_sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
 (p/"results.json").write_text(json.dumps(data,indent=2,allow_nan=False)+"\n")
 (p/"README.md").write_text(f"# HF at {r} Å\n\n[Term energies and verification](results.json) · [Solver log](run.out) · [Protocol](../README.md)\n")

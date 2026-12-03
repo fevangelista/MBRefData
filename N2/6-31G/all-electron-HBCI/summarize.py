@@ -62,14 +62,16 @@ for r in distances:
             states.append(dict(sector=sector,epsilon_var=check["epsilon_var"],source=source,**state))
     states.sort(key=lambda state:(state["sector"],state["rank"]))
     status = "qualified" if len(states)==4 else "partial" if states else "in_progress" if any(trials.values()) else "pending"
-    result=dict(distance_angstrom=r,space=space,status=status,target_per_root_Eh=limit,
+    ham=load(point/"hamiltonian.json")
+    energies={k:ham[k] for k in ("nuclear_repulsion_Eh","rhf_total_energy_Eh")}
+    result=dict(distance_angstrom=r,**energies,space=space,status=status,target_per_root_Eh=limit,
                 qualified_states=states, threshold_measurements=trials)
     if rank_checks:
         result["independent_rank_checks"]=[dict(sector=sector,rank=rank,file=source,
             rank_confirmed=bool(check["rank_confirmed"] and check.get("target_Eh")==target))
             for (sector,rank),(check,source) in rank_checks.items()]
     write(point/"results.json",result)
-    curve.append(dict(distance_angstrom=r,status=status,file=f"{point.name}/results.json",
+    curve.append(dict(distance_angstrom=r,**energies,status=status,file=f"{point.name}/results.json",
                       qualified_states=states))
     if not (point/"README.md").exists():
         (point/"README.md").write_text(f"# N₂ at {r:.2f} Å\n\nThis {space} calculation uses all 14 electrons. See the [dataset methods](../README.md) and [results](results.json) for state identities, selection thresholds, and qualification status. Each threshold JSON has the corresponding raw program output in the file of the same stem with extension .out.\n")

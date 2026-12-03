@@ -94,7 +94,7 @@ for label,irrep,nroots in [("Ag",0,3),("B1g",1,2),("B2u",6,1)]:
     blocks[label] = dict(ndet=helper.ndets(), S2=spin2.tolist(), C4=c4, Evar_Eh=e.tolist(),
                          Evar_plus_PT2_Eh=(e+pt2).tolist())
 record = dict(distance_angstrom=args.r,cholesky_tol=args.cholesky_tol,epsilon_var=args.epsilon,epsilon_PT2=1e-6,
-              RHF_Eh=float(hf.E),blocks=blocks)
+              nuclear_repulsion_Eh=float(ints.E),RHF_Eh=float(hf.E),blocks=blocks)
 file = here/f"R-{args.r:.3f}-eps-{args.epsilon:g}.json"
 file.with_suffix(".tmp").write_text(json.dumps(record,indent=2)+"\n")
 file.with_suffix(".tmp").replace(file)

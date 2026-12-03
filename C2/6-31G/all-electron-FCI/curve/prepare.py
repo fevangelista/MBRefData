@@ -52,7 +52,7 @@ np.testing.assert_allclose(mo,np.eye(18)[:,perm]*phase,rtol=0,atol=1e-7)
 np.savez_compressed(point/"hamiltonian.tmp.npz",scalar_Eh=ints.E,h=ints.H,V=ints.V,C=C,
                     orbital_irreps=orb,rotation_perm=perm,rotation_phase=phase)
 (point/"hamiltonian.tmp.npz").replace(archive)
-meta=dict(distance_angstrom=r,RHF_Eh=float(hf.E),reconstruction_error_Eh=float(eref-hf.E),
+meta=dict(distance_angstrom=r,nuclear_repulsion_Eh=float(ints.E),RHF_Eh=float(hf.E),reconstruction_error_Eh=float(eref-hf.E),
           sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),numpy=np.__version__,
           forte2_revision=subprocess.check_output(["git","-C",str(Path(forte2.__file__).parent),"rev-parse","HEAD"],text=True).strip())
 (point/"hamiltonian.json").write_text(json.dumps(meta,indent=2)+"\n")

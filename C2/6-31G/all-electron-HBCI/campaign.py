@@ -7,7 +7,7 @@ import shlex
 import subprocess
 import time
 
-from protocol import cfg, evaluate, fci, name, revision, root
+from protocol import reference_energies, cfg, evaluate, fci, name, revision, root
 
 hosts=("spark-66ea","spark-6ad0")
 remote="MBRefData-runs/C2/6-31G/all-electron-HBCI"
@@ -74,7 +74,7 @@ def publish():
             file=root/name(r)/"results.json"
             if file.exists():
                 d=json.loads(file.read_text())
-                points.append(dict(distance_angstrom=r,qualified=d.get("qualified",False),file=f"{name(r)}/results.json"))
+                points.append(dict(distance_angstrom=r,**reference_energies(r),qualified=d.get("qualified",False),file=f"{name(r)}/results.json"))
         write(root/"results.json",dict(method="HBCI + deterministic EN-PT2, zero-PT2 extrapolation",
               qualified_reference_energies=4*sum(p["qualified"] for p in points),requested_energies=172,points=points))
         # Stage only completed files, including the matching raw logs.
@@ -103,7 +103,7 @@ def refine(host,r,start,floor):
         if result:
             write(folder/"results.json",result)
         elif not (folder/"results.json").exists():
-            write(folder/"results.json",dict(distance_angstrom=r,qualified=False,status="refining"))
+            write(folder/"results.json",dict(distance_angstrom=r,**reference_energies(r),qualified=False,status="refining"))
         publish()
         if result and result["qualified"]:
             return result["epsilon"]

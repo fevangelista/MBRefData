@@ -16,6 +16,9 @@ if not raw:
 assert len({r["hamiltonian_sha256"] for r in raw}) == 1
 np.testing.assert_allclose([r["output_norm_Eh"] for r in raw],raw[0]["output_norm_Eh"],rtol=1e-10)
 with np.load(here/"hamiltonian.npz") as file:
+    nuclear = float(file["scalar_Eh"])
+    v = file["V"][:6,:6,:6,:6]
+    rhf = nuclear + 2*np.trace(file["h"][:6,:6]) + 2*np.einsum("ijij",v) - np.einsum("ijji",v)
     labels = file["orbital_irreps"].tolist()
 strings = {k: Counter(reduce(operator.xor,occ,0) for occ in itertools.combinations(labels,k))
            for k in (5,6,7)}
@@ -30,7 +33,7 @@ for irrep,label in enumerate(["Ag","B1g","B2g","B3g","Au","B1u","B2u","B3u"]):
 assert sum(b["Ms0_determinants"] for b in blocks.values()) == math.comb(18,6)**2
 assert all((b["n_csfs"],b["n_determinants"]) ==
            (blocks["Ag"]["singlet_csfs"],blocks["Ag"]["Ms0_determinants"]) for b in raw)
-result = {"status":"timing only","machine":"Apple M1 Max, 64 GiB unified memory",
+result = {"nuclear_repulsion_Eh":nuclear,"rhf_total_energy_Eh":float(rhf),"status":"timing only","machine":"Apple M1 Max, 64 GiB unified memory",
           "basis":"6-31G","electrons":12,"spatial_orbitals":18,"frozen_core":0,
           "all_irreps_Ms0_determinants":math.comb(18,6)**2,"D2h_dimensions":blocks,
           "timings":raw,"fci_states":[]}

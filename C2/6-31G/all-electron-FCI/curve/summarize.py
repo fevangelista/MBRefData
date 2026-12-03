@@ -5,7 +5,8 @@ from grid import cfg, point_name, root, save
 
 def point_result(distance):
     point = root/point_name(distance)
-    digest = json.loads((point/"hamiltonian.json").read_text())["sha256"]
+    ham = json.loads((point/"hamiltonian.json").read_text())
+    digest = ham["sha256"]
     blocks = {}
     files = {}
     for label,(irrep,n) in cfg["roots"].items():
@@ -49,7 +50,8 @@ def point_result(distance):
         else:
             missing.update([label,other])
     status="complete" if len(targets)==4 else ("partial" if files else "pending")
-    return dict(distance_angstrom=distance,method="FCI",status=status,blocks=files,states=targets,
+    return dict(distance_angstrom=distance,nuclear_repulsion_Eh=ham["nuclear_repulsion_Eh"],
+                rhf_total_energy_Eh=ham["RHF_Eh"],method="FCI",status=status,blocks=files,states=targets,
                 unresolved_terms=[t for t in cfg["targets"] if t not in targets],
                 review_or_expand=sorted(missing) if len(files)==4 else [])
 
@@ -60,7 +62,8 @@ def summarize():
         data=point_result(r)
         name=point_name(r)+"/results.json"
         save(root/name,data)
-        points.append(dict(distance_angstrom=r,file=name,status=data["status"],terms=len(data["states"])))
+        points.append(dict(distance_angstrom=r,file=name,status=data["status"],terms=len(data["states"]),
+                           nuclear_repulsion_Eh=data["nuclear_repulsion_Eh"],rhf_total_energy_Eh=data["rhf_total_energy_Eh"]))
     count=sum(p["terms"] for p in points)
     save(root/"results.json",dict(method="spin-adapted all-electron FCI",target_energies=4*len(points),
                                  assigned_energies=count,complete_geometries=sum(p["terms"]==4 for p in points),points=points))

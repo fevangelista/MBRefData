@@ -19,6 +19,10 @@ for path in sorted(root.glob("R-*-eps-*.json")):
         row.update(term_assignment="scout",delta_minus_X_Eh=delta[0]-sigma[0],
                    delta_minus_Bprime_Eh=delta[0]-sigma[1], Bprime_minus_X_Eh=sigma[1]-sigma[0],
                    delta_component_difference_Eh=delta[0]-matched[0])
+    r=record["distance_angstrom"]
+    # Historical survey files use the same Forte2 Bohr-to-angstrom conversion.
+    nuclear=record.get("nuclear_repulsion_Eh",36 * 0.529177210903 / r)
+    row.update(nuclear_repulsion_Eh=nuclear,rhf_total_energy_Eh=record["RHF_Eh"])
     rows.append(row)
 result = dict(method="Exploratory all-electron HBCI with deterministic EN-PT2",
               reference_energies_qualified=0,
