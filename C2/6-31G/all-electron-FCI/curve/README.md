@@ -16,6 +16,10 @@ Each eigenvector is projected onto absolute axial angular momentum within comple
 
 The lowest Πu and Δg components must each match their partner in the other D₂h irrep within 1e-7 Eh. The reference energy uses B2u for Π and Ag for Δ. Each assigned term records its source root. When a term is missing the worker requests up to two further blocks with two additional roots per expansion in the affected irreps. Unresolved assignments remain explicit in results.json.
 
+## Campaign status
+
+FCI production was paused on December 2, 2026 after 4 complete geometries and 19 assigned term energies. The completed FCI results provide controls for the [HBCI calibration](../../all-electron-HBCI/README.md).
+
 ## Execution and publication
 
 Run `python prepare.py DISTANCE` from a clean point to regenerate an integral archive. The archive contains the nuclear scalar, MO one- and two-electron integrals, coefficients, D₂h orbital indices and the signed MO permutation for an axial quarter-turn. The input basis file is in the parent directory.
