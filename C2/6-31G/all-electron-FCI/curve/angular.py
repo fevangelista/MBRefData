@@ -3,7 +3,7 @@ import numpy as np
 from forte2.lib.det import Determinant
 
 
-def angular_weights(solver, coeff, perm, phases, irreps):
+def angular_weights(solver, coeff, perm, phases, irreps, selected_index=None):
     # Each real transverse orbital and its C4 partner span a px/py pair.
     pairs = [(i,j) for i,j in enumerate(perm) if i<j]
     n = min(2048,len(coeff))
@@ -32,7 +32,10 @@ def angular_weights(solver, coeff, perm, phases, irreps):
                     (d.set_nb if s else d.set_na)(i,True)
                     sym ^= irreps[i]
             if sym==solver.state.symmetry:
-                amplitudes[mask] = coeff[solver.ci_strings.determinant_index(d)]
+                if selected_index is None:
+                    amplitudes[mask] = coeff[solver.ci_strings.determinant_index(d)]
+                elif d in selected_index:
+                    amplitudes[mask] = coeff[selected_index[d]]
             for k,(s,i,j) in enumerate(single):
                 source = j if (mask>>k)&1 else i
                 crossings = sum(i<p<j for p in occ[s])

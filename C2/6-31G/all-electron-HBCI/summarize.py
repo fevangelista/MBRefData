@@ -4,6 +4,8 @@ from pathlib import Path
 import numpy as np
 
 root=Path(__file__).resolve().parent
+if any("qualified" in json.loads(p.read_text()) for p in root.glob("R-*/results.json")):
+    raise SystemExit("The full campaign index is maintained by campaign.py.")
 points=[]
 for folder in sorted(root.glob("R-*")):
     records=sorted((json.loads(p.read_text()) for p in folder.glob("epsilon-*.json")),
