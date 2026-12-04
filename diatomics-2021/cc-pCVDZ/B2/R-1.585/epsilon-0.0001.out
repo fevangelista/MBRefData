@@ -1,0 +1,501 @@
+=====================================================================
+Content of /home/francesco/MBRefData-runs/diatomics2021/dz/compute.py
+=====================================================================
+"""Prepare a full-valence CASSCF reference and run one all-electron HBCI threshold."""
+from itertools import combinations
+import json
+from pathlib import Path
+import socket
+import subprocess
+import sys
+
+import forte2
+import numpy as np
+import pyscf
+from pyscf import ao2mo, gto, mcscf, scf, symm
+from pyscf.data.elements import charge
+from pyscf.fci import addons as fci_addons
+from forte2.base_classes import DavidsonLiuParams, SelectedCIParams
+from forte2.lib.det import Determinant
+from forte2.sci.sci import _SelectedCISingleStateSolver
+from types import SimpleNamespace
+
+root=Path(__file__).resolve().parent
+cfg=json.loads((root/"input.json").read_text())
+name,r,eps=sys.argv[1],float(sys.argv[2]),float(sys.argv[3])
+atomic=r==0
+spec=cfg["fragments" if atomic else "molecules"][name]
+atoms=spec["atoms"]
+dest=root/"atoms"/name if atomic else root/name/f"R-{r:.3f}"
+dest.mkdir(parents=True,exist_ok=True)
+group="D2h" if atomic or atoms[0]==atoms[-1] else "C2v"
+geom=[(a,(0,0,0 if atomic else (i-.5)*r)) for i,a in enumerate(atoms)]
+basis_data=json.loads((root/"basis.json").read_text())["elements"]
+def shells(a):
+    out=[]
+    for sh in basis_data[str(charge(a))]["electron_shells"]:
+        ls=sh["angular_momentum"]
+        assert len(ls)==1
+        out.append([ls[0],*[[float(ex),*[float(c[i]) for c in sh["coefficients"]]]
+                            for i,ex in enumerate(sh["exponents"])]])
+    return out
+spin=spec["multiplicity"]-1
+mol=gto.M(atom=geom,basis={a:shells(a) for a in atoms},unit="Angstrom",symmetry=group,
+          charge=spec["charge"],spin=spin,verbose=4)
+n=mol.nao
+target=symm.irrep_name2id(group,spec["irrep"])
+archive=dest/"hamiltonian.npz"
+ref_file=dest/"reference.json"
+if not ref_file.exists():
+    heavy=sum(charge(a)>2 for a in atoms)
+    mf=scf.ROHF(mol) if spin else scf.RHF(mol)
+    mf.conv_tol=1e-12
+    if mol.nelectron:
+        mf.kernel()
+        if not mf.converged:
+            mf=mf.newton()
+            mf.kernel()
+        assert mf.converged
+    exact=mol.nelectron<=1
+    if exact:
+        h=mf.get_hcore()
+        from scipy.linalg import eigh
+        e,c=eigh(h,mol.intor("int1e_ovlp"))
+        ehf=ecas=float(e[0]*mol.nelectron+mol.energy_nuc())
+        ncas,core=1,0
+    else:
+        core=heavy
+        ncas=len(atoms)+3*heavy
+        ne=mol.nelectron-2*core
+        if ne==0: # Core-only ionic fragments
+            c=mf.mo_coeff
+            ehf=ecas=float(mf.e_tot)
+        else:
+            if atomic:
+                cas={"Ag":1}
+                if heavy: cas.update(B1u=1,B2u=1,B3u=1)
+                core_ir={"Ag":core}
+            elif group=="C2v":
+                cas={"A1":len(atoms)+heavy,"B1":heavy,"B2":heavy}
+                core_ir={"A1":core}
+            else:
+                cas={"Ag":1+heavy//2,"B1u":1+heavy//2}
+                if heavy: cas.update(B2g=1,B3g=1,B2u=1,B3u=1)
+                core_ir={"Ag":heavy//2,"B1u":heavy//2}
+            mc=mcscf.CASSCF(mf,ncas,ne)
+            mc.fcisolver.wfnsym=target
+            mc.fix_spin_(shift=0.5,ss=spin*(spin+2)/4)
+            mc.conv_tol=1e-11
+            mc.max_cycle_macro=160
+            mos=mcscf.sort_mo_by_irrep(mc,mf.mo_coeff,cas,core_ir)
+            mc.kernel(mos)
+            if not mc.converged:
+                mc=mc.newton()
+                mc.kernel(mc.mo_coeff,mc.ci)
+            assert mc.converged
+            c=mc.mo_coeff
+            ehf,ecas=float(mf.e_tot),float(mc.e_tot)
+    orb=np.zeros(n,dtype=int) if exact else symm.label_orb_symm(mol,mol.irrep_id,mol.symm_orb,c)
+    ref=dict(species=name,geometry_angstrom=geom,r_angstrom=None if atomic else r,
+             charge=spec["charge"],multiplicity=spin+1,irrep=spec["irrep"],electrons=mol.nelectron,
+             nuclear_repulsion_Eh=mol.energy_nuc(),rhf_or_rohf_total_energy_Eh=ehf,
+             casscf_total_energy_Eh=ecas,spatial_orbitals=n,casscf_core_orbitals=core,
+             casscf_active_orbitals=ncas,frozen_hbci_orbitals=0,pyscf_version=pyscf.__version__)
+    if not exact:
+        h=c.T@mf.get_hcore()@c
+        eri=ao2mo.restore(1,ao2mo.kernel(mol,c),n)
+        np.savez_compressed(archive,h=h,V=eri.transpose(0,2,1,3),C=c,orb=orb)
+    ref_file.write_text(json.dumps(ref,indent=2)+"\n")
+ref=json.loads(ref_file.read_text())
+if mol.nelectron<=1:
+    evar=ref["casscf_total_energy_Eh"]
+    pt=0.; ndets=1; s2=spin*(spin+2)/4
+else:
+    core=ref["casscf_core_orbitals"]; ncas=ref["casscf_active_orbitals"]
+    with np.load(archive) as z:
+        orb=z["orb"].tolist()
+        ints=SimpleNamespace(H=z["h"],V=np.ascontiguousarray(z["V"]),E=ref["nuclear_repulsion_Eh"],system=SimpleNamespace(point_group=group.upper()))
+    occ=range(core,core+ncas)
+    seeds=[]
+    for aa in combinations(occ,mol.nelec[0]-core):
+        for bb in combinations(occ,mol.nelec[1]-core):
+            ir=0
+            for i in aa+bb: ir^=orb[i]
+            if ir!=target: continue
+            d=Determinant.zero()
+            for i in (*range(core),*aa): d.set_na(i,True)
+            for i in (*range(core),*bb): d.set_nb(i,True)
+            seeds.append(d)
+    assert seeds
+    solver=_SelectedCISingleStateSolver(mo_space=forte2.MOSpace(nmo=n,active_orbitals=list(range(n))),
+        state=forte2.State(nel=mol.nelectron,multiplicity=spin+1,ms=spin/2,symmetry=target,symmetry_label=spec["irrep"]),
+        ints=ints,nroot=1,active_orbsym=[orb],sci_params=SelectedCIParams(guess_dets=seeds,
+        var_threshold=eps,pt2_threshold=eps/10,e_tol=1e-12,maxcycle=250),
+        davidson_liu_params=DavidsonLiuParams(e_tol=1e-11,r_tol=5e-8,basis_per_root=20,collapse_per_root=4,maxiter=300),
+        die_if_not_converged=True)
+    solver.run()
+    helper=solver.sci_helper
+    assert solver.eigensolver.converged and helper.num_new_dets_var()==0
+    helper.select_hbci(float("inf"),0.)
+    evar=float(solver.e_var[0]);pt=float(helper.ept2_pt()[0]);ndets=helper.ndets()
+    s2=float(helper.compute_spin2()[0])
+    assert abs(s2-spin*(spin+2)/4)<1e-4,(s2,spin)
+row=dict(**ref,epsilon=eps,total_energy_Eh=evar+pt,variational_Eh=evar,pt2_Eh=pt,
+         determinants=ndets,spin_squared=s2,host=socket.gethostname(),
+         forte2_revision=subprocess.check_output(["git","-C",str(Path(forte2.__file__).parent),"rev-parse","HEAD"],text=True).strip())
+path=dest/f"epsilon-{eps:.6g}.json"
+tmp=path.with_suffix(".tmp");tmp.write_text(json.dumps(row,indent=2,allow_nan=False)+"\n");tmp.replace(path)
+
+=====================================================================
+forte2: using 2 threads for parallel sections
+#INFO: **** input file is /home/francesco/MBRefData-runs/diatomics2021/dz/compute.py ****
+"""Prepare a full-valence CASSCF reference and run one all-electron HBCI threshold."""
+from itertools import combinations
+import json
+from pathlib import Path
+import socket
+import subprocess
+import sys
+
+import forte2
+import numpy as np
+import pyscf
+from pyscf import ao2mo, gto, mcscf, scf, symm
+from pyscf.data.elements import charge
+from pyscf.fci import addons as fci_addons
+from forte2.base_classes import DavidsonLiuParams, SelectedCIParams
+from forte2.lib.det import Determinant
+from forte2.sci.sci import _SelectedCISingleStateSolver
+from types import SimpleNamespace
+
+root=Path(__file__).resolve().parent
+cfg=json.loads((root/"input.json").read_text())
+name,r,eps=sys.argv[1],float(sys.argv[2]),float(sys.argv[3])
+atomic=r==0
+spec=cfg["fragments" if atomic else "molecules"][name]
+atoms=spec["atoms"]
+dest=root/"atoms"/name if atomic else root/name/f"R-{r:.3f}"
+dest.mkdir(parents=True,exist_ok=True)
+group="D2h" if atomic or atoms[0]==atoms[-1] else "C2v"
+geom=[(a,(0,0,0 if atomic else (i-.5)*r)) for i,a in enumerate(atoms)]
+basis_data=json.loads((root/"basis.json").read_text())["elements"]
+def shells(a):
+    out=[]
+    for sh in basis_data[str(charge(a))]["electron_shells"]:
+        ls=sh["angular_momentum"]
+        assert len(ls)==1
+        out.append([ls[0],*[[float(ex),*[float(c[i]) for c in sh["coefficients"]]]
+                            for i,ex in enumerate(sh["exponents"])]])
+    return out
+spin=spec["multiplicity"]-1
+mol=gto.M(atom=geom,basis={a:shells(a) for a in atoms},unit="Angstrom",symmetry=group,
+          charge=spec["charge"],spin=spin,verbose=4)
+n=mol.nao
+target=symm.irrep_name2id(group,spec["irrep"])
+archive=dest/"hamiltonian.npz"
+ref_file=dest/"reference.json"
+if not ref_file.exists():
+    heavy=sum(charge(a)>2 for a in atoms)
+    mf=scf.ROHF(mol) if spin else scf.RHF(mol)
+    mf.conv_tol=1e-12
+    if mol.nelectron:
+        mf.kernel()
+        if not mf.converged:
+            mf=mf.newton()
+            mf.kernel()
+        assert mf.converged
+    exact=mol.nelectron<=1
+    if exact:
+        h=mf.get_hcore()
+        from scipy.linalg import eigh
+        e,c=eigh(h,mol.intor("int1e_ovlp"))
+        ehf=ecas=float(e[0]*mol.nelectron+mol.energy_nuc())
+        ncas,core=1,0
+    else:
+        core=heavy
+        ncas=len(atoms)+3*heavy
+        ne=mol.nelectron-2*core
+        if ne==0: # Core-only ionic fragments
+            c=mf.mo_coeff
+            ehf=ecas=float(mf.e_tot)
+        else:
+            if atomic:
+                cas={"Ag":1}
+                if heavy: cas.update(B1u=1,B2u=1,B3u=1)
+                core_ir={"Ag":core}
+            elif group=="C2v":
+                cas={"A1":len(atoms)+heavy,"B1":heavy,"B2":heavy}
+                core_ir={"A1":core}
+            else:
+                cas={"Ag":1+heavy//2,"B1u":1+heavy//2}
+                if heavy: cas.update(B2g=1,B3g=1,B2u=1,B3u=1)
+                core_ir={"Ag":heavy//2,"B1u":heavy//2}
+            mc=mcscf.CASSCF(mf,ncas,ne)
+            mc.fcisolver.wfnsym=target
+            mc.fix_spin_(shift=0.5,ss=spin*(spin+2)/4)
+            mc.conv_tol=1e-11
+            mc.max_cycle_macro=160
+            mos=mcscf.sort_mo_by_irrep(mc,mf.mo_coeff,cas,core_ir)
+            mc.kernel(mos)
+            if not mc.converged:
+                mc=mc.newton()
+                mc.kernel(mc.mo_coeff,mc.ci)
+            assert mc.converged
+            c=mc.mo_coeff
+            ehf,ecas=float(mf.e_tot),float(mc.e_tot)
+    orb=np.zeros(n,dtype=int) if exact else symm.label_orb_symm(mol,mol.irrep_id,mol.symm_orb,c)
+    ref=dict(species=name,geometry_angstrom=geom,r_angstrom=None if atomic else r,
+             charge=spec["charge"],multiplicity=spin+1,irrep=spec["irrep"],electrons=mol.nelectron,
+             nuclear_repulsion_Eh=mol.energy_nuc(),rhf_or_rohf_total_energy_Eh=ehf,
+             casscf_total_energy_Eh=ecas,spatial_orbitals=n,casscf_core_orbitals=core,
+             casscf_active_orbitals=ncas,frozen_hbci_orbitals=0,pyscf_version=pyscf.__version__)
+    if not exact:
+        h=c.T@mf.get_hcore()@c
+        eri=ao2mo.restore(1,ao2mo.kernel(mol,c),n)
+        np.savez_compressed(archive,h=h,V=eri.transpose(0,2,1,3),C=c,orb=orb)
+    ref_file.write_text(json.dumps(ref,indent=2)+"\n")
+ref=json.loads(ref_file.read_text())
+if mol.nelectron<=1:
+    evar=ref["casscf_total_energy_Eh"]
+    pt=0.; ndets=1; s2=spin*(spin+2)/4
+else:
+    core=ref["casscf_core_orbitals"]; ncas=ref["casscf_active_orbitals"]
+    with np.load(archive) as z:
+        orb=z["orb"].tolist()
+        ints=SimpleNamespace(H=z["h"],V=np.ascontiguousarray(z["V"]),E=ref["nuclear_repulsion_Eh"],system=SimpleNamespace(point_group=group.upper()))
+    occ=range(core,core+ncas)
+    seeds=[]
+    for aa in combinations(occ,mol.nelec[0]-core):
+        for bb in combinations(occ,mol.nelec[1]-core):
+            ir=0
+            for i in aa+bb: ir^=orb[i]
+            if ir!=target: continue
+            d=Determinant.zero()
+            for i in (*range(core),*aa): d.set_na(i,True)
+            for i in (*range(core),*bb): d.set_nb(i,True)
+            seeds.append(d)
+    assert seeds
+    solver=_SelectedCISingleStateSolver(mo_space=forte2.MOSpace(nmo=n,active_orbitals=list(range(n))),
+        state=forte2.State(nel=mol.nelectron,multiplicity=spin+1,ms=spin/2,symmetry=target,symmetry_label=spec["irrep"]),
+        ints=ints,nroot=1,active_orbsym=[orb],sci_params=SelectedCIParams(guess_dets=seeds,
+        var_threshold=eps,pt2_threshold=eps/10,e_tol=1e-12,maxcycle=250),
+        davidson_liu_params=DavidsonLiuParams(e_tol=1e-11,r_tol=5e-8,basis_per_root=20,collapse_per_root=4,maxiter=300),
+        die_if_not_converged=True)
+    solver.run()
+    helper=solver.sci_helper
+    assert solver.eigensolver.converged and helper.num_new_dets_var()==0
+    helper.select_hbci(float("inf"),0.)
+    evar=float(solver.e_var[0]);pt=float(helper.ept2_pt()[0]);ndets=helper.ndets()
+    s2=float(helper.compute_spin2()[0])
+    assert abs(s2-spin*(spin+2)/4)<1e-4,(s2,spin)
+row=dict(**ref,epsilon=eps,total_energy_Eh=evar+pt,variational_Eh=evar,pt2_Eh=pt,
+         determinants=ndets,spin_squared=s2,host=socket.gethostname(),
+         forte2_revision=subprocess.check_output(["git","-C",str(Path(forte2.__file__).parent),"rev-parse","HEAD"],text=True).strip())
+path=dest/f"epsilon-{eps:.6g}.json"
+tmp=path.with_suffix(".tmp");tmp.write_text(json.dumps(row,indent=2,allow_nan=False)+"\n");tmp.replace(path)
+#INFO: ******************** input file end ********************
+
+
+System: uname_result(system='Linux', node='spark-66ea', release='7.0.0-1025-nvidia', version='#26~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Tue Nov  3 19:27:25 UTC 2', machine='aarch64')  Threads 2
+Python 3.12.12 | packaged by conda-forge | (main, Oct 22 2025, 23:16:53) [GCC 14.3.0]
+numpy 2.3.5  scipy 1.16.3  h5py 3.16.0
+Date: Fri Dec  4 13:21:15 2026
+PySCF version 2.13.0
+PySCF path  /home/francesco/MBRefData-runs/diatomics2021/pylibs/pyscf
+
+[CONFIG] conf_file None
+[INPUT] verbose = 4
+[INPUT] num. atoms = 2
+[INPUT] num. electrons = 10
+[INPUT] charge = 0
+[INPUT] spin (= nelec alpha-beta = 2S) = 2
+[INPUT] symmetry D2h subgroup None
+[INPUT] Mole.unit = Angstrom
+[INPUT] Symbol           X                Y                Z      unit          X                Y                Z       unit  Magmom
+[INPUT]  1 B      0.000000000000   0.000000000000  -0.792500000000 AA    0.000000000000   0.000000000000  -1.497607953718 Bohr   0.0
+[INPUT]  2 B      0.000000000000   0.000000000000   0.792500000000 AA    0.000000000000   0.000000000000   1.497607953718 Bohr   0.0
+
+nuclear repulsion = 8.34664370536278
+point group symmetry = Dooh, use subgroup D2h
+symmetry origin: [ 0.00000000e+00  0.00000000e+00 -2.22044605e-17]
+symmetry axis x: [1. 0. 0.]
+symmetry axis y: [0. 1. 0.]
+symmetry axis z: [0. 0. 1.]
+num. orbitals of irrep Ag = 9
+num. orbitals of irrep B1g = 1
+num. orbitals of irrep B2g = 4
+num. orbitals of irrep B3g = 4
+num. orbitals of irrep Au = 1
+num. orbitals of irrep B1u = 9
+num. orbitals of irrep B2u = 4
+num. orbitals of irrep B3u = 4
+number of shells = 10
+number of NR pGTOs = 60
+number of NR cGTOs = 36
+basis = {'B': [[0, [4570.0, 0.000696, -0.000139, 0.0], [685.9, 0.005353, -0.001097, 0.0], [156.5, 0.027134, -0.005444, 0.0], [44.47, 0.10138, -0.021916, 0.0], [14.48, 0.272055, -0.059751, 0.0], [5.131, 0.448403, -0.138732, 0.0], [1.898, 0.290123, -0.131482, 0.0], [0.3329, 0.014322, 0.539526, 0.0], [0.1043, -0.003486, 0.580774, 1.0]], [1, [6.001, 0.035481, 0.0], [1.241, 0.198072, 0.0], [0.3364, 0.50523, 0.0], [0.09538, 0.479499, 1.0]], [2, [0.343, 1.0]], [0, [3.066, 1.0]], [1, [9.94, 1.0]]]}
+ecp = {}
+CPU time:         0.30
+
+
+******** <class 'pyscf.scf.hf_symm.SymAdaptedROHF'> ********
+method = SymAdaptedROHF
+initial guess = minao
+damping factor = 0
+level_shift factor = 0
+DIIS = <class 'pyscf.scf.diis.CDIIS'>
+diis_start_cycle = 1
+diis_space = 8
+diis_damp = 0
+SCF conv_tol = 1e-12
+SCF conv_tol_grad = None
+SCF max_cycles = 50
+direct_scf = True
+direct_scf_tol = 1e-13
+chkfile to save SCF result = /tmp/tmpsgzu2e92
+max_memory 4000 MB (current use 118 MB)
+num. doubly occ = 4  num. singly occ = 2
+Freeze 0 electrons in irreps []
+    10 free electrons in irreps Ag B1g B2g B3g Au B1u B2u B3u
+Set gradient conv threshold to 1e-06
+init E= -49.1482313709755
+HOMO (B3u) = -0.0831241860432066  LUMO (Ag) = -0.0411020053050599
+cycle= 1 E= -49.0595749214342  delta_E= 0.0887  |g|= 0.152  |ddm|= 1.38
+HOMO (B3u) = -0.202697368235937  LUMO (Ag) = -0.0646145403903322
+cycle= 2 E= -49.0813759075048  delta_E= -0.0218  |g|= 0.0596  |ddm|= 0.557
+HOMO (B2u) = -0.160207070436437  LUMO (Ag) = -0.0325921444149859
+cycle= 3 E= -49.0826111650748  delta_E= -0.00124  |g|= 0.016  |ddm|= 0.172
+HOMO (B3u) = -0.157829633109311  LUMO (Ag) = -0.0320426664645925
+cycle= 4 E= -49.082832197376  delta_E= -0.000221  |g|= 0.00263  |ddm|= 0.0838
+HOMO (B3u) = -0.158416671315993  LUMO (Ag) = -0.0333815511836111
+cycle= 5 E= -49.0828397381489  delta_E= -7.54e-06  |g|= 0.000529  |ddm|= 0.016
+HOMO (B2u) = -0.158544724765633  LUMO (Ag) = -0.0335888409751792
+cycle= 6 E= -49.0828400570333  delta_E= -3.19e-07  |g|= 5.22e-05  |ddm|= 0.00331
+HOMO (B2u) = -0.158536026722766  LUMO (Ag) = -0.0335990041895666
+cycle= 7 E= -49.0828400603914  delta_E= -3.36e-09  |g|= 5.32e-06  |ddm|= 0.000354
+HOMO (B2u) = -0.158536532714884  LUMO (Ag) = -0.0335985464924295
+cycle= 8 E= -49.0828400604177  delta_E= -2.63e-11  |g|= 4.41e-07  |ddm|= 9.03e-05
+HOMO (B3u) = -0.158536225745757  LUMO (Ag) = -0.0335985034418744
+cycle= 9 E= -49.0828400604179  delta_E= -1.56e-13  |g|= 3.86e-08  |ddm|= 3.58e-06
+HOMO (B3u) = -0.158536243130051  LUMO (Ag) = -0.0335984932082898
+Extra cycle  E= -49.0828400604179  delta_E= -1.42e-14  |g|= 1.25e-08  |ddm|= 1.88e-07
+converged SCF energy = -49.0828400604179
+ncore for each irreps {'Ag': 1, 'B1u': 1}
+ncas for each irreps {'Ag': 2, 'B1u': 2, 'B2g': 1, 'B3g': 1, 'B2u': 1, 'B3u': 1}
+(0-based) caslst = [2 3 4 5 6 7 8 9]
+
+******** <class 'pyscf.mcscf.mc1step_symm.SymAdaptedCASSCF'> ********
+CAS (4e+2e, 8o), ncore = 2, nvir = 26
+max_cycle_macro = 160
+max_cycle_micro = 4
+conv_tol = 1e-11
+conv_tol_grad = None
+orbital rotation max_stepsize = 0.02
+orbital rotation threshold for CI restart = 0.01
+augmented hessian ah_max_cycle = 30
+augmented hessian ah_conv_tol = 1e-12
+augmented hessian ah_linear dependence = 1e-14
+augmented hessian ah_level shift = 1e-08
+augmented hessian ah_start_tol = 2.5
+augmented hessian ah_start_cycle = 3
+augmented hessian ah_grad_trust_region = 3
+kf_trust_region = 3
+kf_interval = 4
+ci_response_space = 4
+ci_grad_trust_region = 3
+with_dep4 0
+natorb = False
+canonicalization = True
+sorting_mo_energy = False
+ao2mo_level = 2
+chkfile = /tmp/tmpsgzu2e92
+max_memory 4000 MB (current use 125 MB)
+internal_rotation = False
+******** <class 'pyscf.fci.addons.SpinPenaltyFCISolver'> ********
+max. cycles = 50
+conv_tol = 1e-08
+davidson only = True
+linear dependence = 1e-12
+level shift = 0.001
+max iter space = 12
+max_memory 4000 MB
+nroots = 1
+pspace_size = 400
+spin = None
+Input CI wfn symmetry = B1g
+Symmetries of active orbitals: Ag B1u B2u B3u Ag B2g B3g B1u
+Active space CI wfn symmetry = B1g
+CASCI E = -49.1685558731989  S^2 = 2.0000000
+Set conv_tol_grad to 3.16228e-06
+macro iter   1 ( 21 JK    4 micro), CASSCF E = -49.2004703435865  dE = -3.19144704e-02  S^2 = 2.0000000
+               |grad[o]|=0.0771  |grad[c]|=0.0308  |ddm|=0.0591  |maxRot[o]|=0.296
+macro iter   2 ( 21 JK    4 micro), CASSCF E = -49.2111503382805  dE = -1.06799947e-02  S^2 = 2.0000000
+               |grad[o]|=0.0342  |grad[c]|=0.0127  |ddm|=0.0105  |maxRot[o]|=0.308
+macro iter   3 ( 14 JK    4 micro), CASSCF E = -49.2125344368441  dE = -1.38409856e-03  S^2 = 2.0000000
+               |grad[o]|=0.0127  |grad[c]|=0.00205  |ddm|=0.00893  |maxRot[o]|=0.152
+macro iter   4 (  8 JK    3 micro), CASSCF E = -49.2125345351481  dE = -9.83040493e-08  S^2 = 2.0000000
+               |grad[o]|=0.000245  |grad[c]|=7.93e-05  |ddm|=    0  |maxRot[o]|=0.000537
+macro iter   5 (  6 JK    2 micro), CASSCF E = -49.2125345373756  dE = -2.22744490e-09  S^2 = 2.0000000
+               |grad[o]|=1.18e-05  |grad[c]|=6.39e-05  |ddm|=    0  |maxRot[o]|=2.02e-05
+macro iter   6 (  3 JK    1 micro), CASSCF E = -49.2125345386478  dE = -1.27226940e-09  S^2 = 2.0000000
+               |grad[o]|=3.62e-06  |grad[c]|=4.23e-05  |ddm|=    0  |maxRot[o]|=1.12e-05
+macro iter   7 (  2 JK    1 micro), CASSCF E = -49.2125345395015  dE = -8.53717097e-10  S^2 = 2.0000000
+               |grad[o]|=4.34e-06  |grad[c]|=4.02e-05  |ddm|=    0  |maxRot[o]|=1.38e-05
+macro iter   8 (  2 JK    1 micro), CASSCF E = -49.2125345400815  dE = -5.80001824e-10  S^2 = 2.0000000
+               |grad[o]|=2.31e-06  |grad[c]|=2.89e-05  |ddm|=5.01e-16  |maxRot[o]|=7.38e-06
+macro iter   9 (  2 JK    1 micro), CASSCF E = -49.2125345404929  dE = -4.11382928e-10  S^2 = 2.0000000
+               |grad[o]|=2.75e-06  |grad[c]|=2.8e-05  |ddm|=1.43e-15  |maxRot[o]|=9.05e-06
+macro iter  10 (  2 JK    1 micro), CASSCF E = -49.2125345407827  dE = -2.89794855e-10  S^2 = 2.0000000
+               |grad[o]|=1.55e-06  |grad[c]|=2.06e-05  |ddm|=1.05e-15  |maxRot[o]|=4.86e-06
+macro iter  11 (  2 JK    1 micro), CASSCF E = -49.2125345409927  dE = -2.09944062e-10  S^2 = 2.0000000
+               |grad[o]|=1.85e-06  |grad[c]|=2.01e-05  |ddm|=    0  |maxRot[o]|=5.85e-06
+macro iter  12 (  2 JK    1 micro), CASSCF E = -49.2125345411433  dE = -1.50599533e-10  S^2 = 2.0000000
+               |grad[o]|=1.08e-06  |grad[c]|=1.5e-05  |ddm|=    0  |maxRot[o]|=3.17e-06
+macro iter  13 (  2 JK    1 micro), CASSCF E = -49.2125345412535  dE = -1.10262022e-10  S^2 = 2.0000000
+               |grad[o]|=1.29e-06  |grad[c]|=1.45e-05  |ddm|=    0  |maxRot[o]|=3.73e-06
+macro iter  14 (  1 JK    1 micro), CASSCF E = -49.2125345413334  dE = -7.98578981e-11  S^2 = 2.0000000
+               |grad[o]|=7.69e-07  |grad[c]|=1.1e-05  |ddm|=    0  |maxRot[o]|=2.28e-06
+macro iter  15 (  2 JK    1 micro), CASSCF E = -49.2125345413923  dE = -5.89395199e-11  S^2 = 2.0000000
+               |grad[o]|=8.94e-07  |grad[c]|=1.06e-05  |ddm|=    0  |maxRot[o]|=2.24e-06
+macro iter  16 (  1 JK    1 micro), CASSCF E = -49.2125345414353  dE = -4.29736247e-11  S^2 = 2.0000000
+               |grad[o]|=5.7e-07  |grad[c]|=8.08e-06  |ddm|=8.9e-16  |maxRot[o]|=1.39e-06
+macro iter  17 (  1 JK    1 micro), CASSCF E = -49.2125345414671  dE = -3.18181037e-11  S^2 = 2.0000000
+               |grad[o]|=6.82e-07  |grad[c]|=7.8e-06  |ddm|=    0  |maxRot[o]|=1.58e-06
+macro iter  18 (  1 JK    1 micro), CASSCF E = -49.2125345414905  dE = -2.33342234e-11  S^2 = 2.0000000
+               |grad[o]|=4.99e-07  |grad[c]|=5.97e-06  |ddm|=    0  |maxRot[o]|=1.01e-06
+macro iter  19 ( 14 JK    1 micro), CASSCF E = -49.2125345415077  dE = -1.72519776e-11  S^2 = 2.0000000
+               |grad[o]|=5.91e-07  |grad[c]|=5.74e-06  |ddm|=    0  |maxRot[o]|=1.14e-06
+macro iter  20 (  1 JK    1 micro), CASSCF E = -49.2125345415198  dE = -1.21360699e-11  S^2 = 2.0000000
+               |grad[o]|=4.99e-07  |grad[c]|=4.39e-06  |ddm|=    0  |maxRot[o]|=    0
+macro iter  21 (  1 JK    1 micro), CASSCF E = -49.2125345415285  dE = -8.67572680e-12  S^2 = 2.0000000
+               |grad[o]|=7.88e-07  |grad[c]|=4.12e-06  |ddm|=    0  |maxRot[o]|=    0
+1-step CASSCF converged in  21 macro (109 JK  33 micro) steps
+CASSCF canonicalization
+Density matrix diagonal elements [1.95427593 1.66576232 0.96956212 0.96956212 0.31245334 0.05517788
+ 0.05517788 0.01802841]
+CASSCF energy = -49.2125345415285
+CASCI E = -49.2125345415285  E(CI) = -8.24780401142830  S^2 = 2.0000000
+Initial guess states:
+  Root 0:
+    |2220aa200000000000000000000000000000>:       0.335941007330
+    |222aa0ab0000000000000000000000000000>:      -0.081366484504
+    |222aa0ba0000000000000000000000000000>:      -0.100454916990
+    |222ab0aa0000000000000000000000000000>:       0.024558898185
+    |222ba0aa0000000000000000000000000000>:       0.043647330671
+    |2222aa000000000000000000000000000000>:      -0.905032078571
+    |22a2aab00000000000000000000000000000>:       0.088863142088
+    |22a2aba00000000000000000000000000000>:       0.011503672255
+    |22a2baa00000000000000000000000000000>:      -0.011503672255
+    |22b2aaa00000000000000000000000000000>:       0.065855797578
+    |222a0aa0b000000000000000000000000000>:       0.081366484504
+    |222a0ab0a000000000000000000000000000>:       0.100454916990
+    |222a0ba0a000000000000000000000000000>:      -0.024558898185
+    |222b0aa0a000000000000000000000000000>:      -0.043647330671
+    |2222000aa000000000000000000000000000>:      -0.080131799834
+    |22aaa20b0000000000000000000000000000>:       0.027557497489
+    |22aab20a0000000000000000000000000000>:      -0.000413235161
+    |22aba20a0000000000000000000000000000>:      -0.059810509551
+    |22baa20a0000000000000000000000000000>:      -0.031839776901
+    |22aa2a00b000000000000000000000000000>:       0.027557497489
+    |22aa2b00a000000000000000000000000000>:      -0.000413235161
+    |22ab2a00a000000000000000000000000000>:      -0.059810509551
+    |22ba2a00a000000000000000000000000000>:      -0.031839776901
