@@ -11,3 +11,7 @@ The initial grid spacing is 0.20 bohr. After evaluating it, the driver adds poin
 [Curve and occupations](results.json) · [Grid options](input.json) · [Basis shells](basis.json) · [Calculation input](run.py) · [Refinement and indexing](grid.py)
 
 Run `python run.py R` with the Forte2 environment and redirect output to the geometry's `run.out`. Each completed point contains its geometry, effective Hamiltonian, orbital coefficients and labels, raw output, spin-resolved records, and combined results. The Hamiltonian stores the nuclear repulsion in scalar_Eh, core one-electron matrix in h, and two-electron integrals in Forte2 physicists’ order in V. Run `python grid.py` to rebuild the index and list outstanding coordinates in hundredths of a bohr.
+
+## Refined gaps
+
+The completed scan contains 46 geometries and 368 state energies. The smallest sampled ¹A₁ root-1-to-root-2 gap is 0.039939543181 Eh at R = 2.84 bohr. The corresponding ³A₁ gap is 0.013336673998 Eh at R = 3.03 bohr. Both minima have computed neighbors on each side at 0.01-bohr spacing. [Singlet minimum](R-2.84/results.json) · [Triplet minimum](R-3.03/results.json)
