@@ -1,6 +1,7 @@
 """Prepare a full-valence CASSCF reference and run one all-electron HBCI threshold."""
 from itertools import combinations
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -127,6 +128,7 @@ else:
     solver=_SelectedCISingleStateSolver(mo_space=forte2.MOSpace(nmo=n,active_orbitals=list(range(n))),
         state=forte2.State(nel=mol.nelectron,multiplicity=spin+1,ms=spin/2,symmetry=target,symmetry_label=spec["irrep"]),
         ints=ints,nroot=1,active_orbsym=[orb],sci_params=SelectedCIParams(guess_dets=seeds,
+        num_batches_per_thread=int(os.getenv("HBCI_BATCHES_PER_THREAD","4")),
         var_threshold=eps,pt2_threshold=eps/10,e_tol=1e-12,maxcycle=250),
         davidson_liu_params=DavidsonLiuParams(e_tol=1e-11,r_tol=5e-8,basis_per_root=20,collapse_per_root=4,maxiter=300),
         die_if_not_converged=True)
@@ -138,7 +140,7 @@ else:
     s2=float(helper.compute_spin2()[0])
     assert abs(s2-spin*(spin+2)/4)<1e-4,(s2,spin)
 row=dict(**ref,epsilon=eps,total_energy_Eh=evar+pt,variational_Eh=evar,pt2_Eh=pt,
-         determinants=ndets,spin_squared=s2,host=socket.gethostname(),
+         determinants=ndets,batches_per_thread=int(os.getenv("HBCI_BATCHES_PER_THREAD","4")),spin_squared=s2,host=socket.gethostname(),
          forte2_revision=subprocess.check_output(["git","-C",str(Path(forte2.__file__).parent),"rev-parse","HEAD"],text=True).strip())
 path=dest/f"epsilon-{eps:.6g}.json"
 tmp=path.with_suffix(".tmp");tmp.write_text(json.dumps(row,indent=2,allow_nan=False)+"\n");tmp.replace(path)
