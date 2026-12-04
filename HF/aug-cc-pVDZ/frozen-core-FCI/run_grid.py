@@ -14,7 +14,7 @@ def run():
     order=list(dict.fromkeys([pilot,1.50,4.50,*cfg["distances_angstrom"]]))
     for r in order:
         p=root/f"R-{r:.2f}"
-        for m in (1,3):
+        for m in sorted({term[0] for term in cfg["terms"]}):
             for irrep in ("A1","B1","B2"):
                 stem=p/f"{m}-{irrep}"
                 result=p/(stem.name+".json")

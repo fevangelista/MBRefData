@@ -37,5 +37,5 @@ for r in cfg["distances_angstrom"]:
     save(p/"results.json",row)
     (p/"README.md").write_text(f"# HF at {r:.2f} Å\n\n[Results](results.json) · [Orbital reference and provenance](hamiltonian.json) · [Preparation output](prepare.out) · [Protocol](../README.md)\n")
     points.append(dict(file=f"{p.name}/results.json",**row))
-save(root/"results.json",dict(method="frozen-core FCI",requested_terms=4*len(points),
+save(root/"results.json",dict(method="frozen-core FCI",requested_terms=len(cfg["terms"])*len(points),
      completed_terms=sum(len(p["terms"]) for p in points),points=points))
