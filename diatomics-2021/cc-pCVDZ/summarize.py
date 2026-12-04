@@ -16,6 +16,17 @@ def summary():
         rows.append(row)
     complete=sum(row["status"]=="converged" for row in rows)
     data=dict(requested_species=len(rows),converged_species=complete,species=rows)
+    requests=json.loads((root/"rerun-requests.json").read_text())
+    coverage={}
+    for host,paths in requests.items():
+        native=0
+        for path in paths:
+            f=Path(path)
+            f=root/"atoms"/host/Path(*f.parts[1:]) if f.parts[0]=="atoms" else root/f
+            if f.exists():
+                native+=json.loads(f.read_text()).get("orbital_engine")=="Forte2"
+        coverage[host]=dict(requested=len(paths),completed=native)
+    data["historical_threshold_reruns"]=coverage
     p=root/"results.json"
     p.write_text(json.dumps(data,indent=2,allow_nan=False)+"\n")
     return complete

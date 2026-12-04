@@ -1,6 +1,7 @@
 """Rediagonalize archived Forte2 integrals with spin-adapted full configuration interaction."""
 from collections import defaultdict
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,7 +9,8 @@ import forte2
 import numpy as np
 from forte2.base_classes import CIParams, DavidsonLiuParams
 from forte2.ci.ci import _CISingleStateSolver
-from forte2.symmetry.sym_utils import COTTON_LABELS
+from forte2.symmetry.sym_utils import COTTON_LABELS, get_symmetry_ops
+from forte2.jkbuilder.mointegrals import RestrictedMOIntegrals
 
 def integrals(folder):
     with np.load(folder/"hamiltonian.npz") as a:
@@ -27,8 +29,31 @@ def integrals(folder):
         active=[a["correlated_indices"].tolist().index(k) for k in a["cas_indices"]]
         return a["h"],v,float(a["scalar_Eh"]),orb,active
 
-def check(folder,group,nel,states,cas=False):
-    h,v,scalar,orb,active=integrals(folder)
+def fresh_integrals(folder,group,occupations):
+    # Read the basis from its own directory (Forte2 normalizes basis filenames).
+    xyz="\n".join((folder/"geometry.xyz").read_text().splitlines()[2:])
+    cwd=Path.cwd()
+    try:
+        os.chdir(folder.parent)
+        system=forte2.System(xyz=xyz,unit="angstrom",basis_set="basis.json",symmetry=False,
+                             cholesky_tei=True,cholesky_tol=1e-12)
+    finally:
+        os.chdir(cwd)
+    system.point_group=group
+    system.symmetry=True
+    positions=system.atomic_positions
+    for op,matrix in get_symmetry_ops(group).items():
+        match=np.linalg.norm((positions@matrix.T)[:,None,:]-positions[None,:,:],axis=2)<1e-8
+        assert np.all(match.sum(axis=0)==1) and np.all(match.sum(axis=1)==1)
+        system.atom_map[op]=match.argmax(axis=1)
+    hf=forte2.RHF(charge=0,irrep_occupations=occupations,e_tol=1e-12,d_tol=1e-9,maxiter=300)(system)
+    hf.run()
+    assert hf.converged
+    ints=RestrictedMOIntegrals(system,hf.mos.C[0],range(system.nbf))
+    return ints.H,ints.V,ints.E,np.asarray(hf.mos.irrep_indices[0]),None
+
+def check(folder,group,nel,states,cas=False,occupations=None):
+    h,v,scalar,orb,active=(fresh_integrals(folder,group,occupations) if occupations else integrals(folder))
     if cas:
         h=h[np.ix_(active,active)]
         v=v[np.ix_(active,active,active,active)]
