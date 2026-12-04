@@ -81,6 +81,8 @@ if not ref_file.exists():
     ref_file.write_text(json.dumps(ref,indent=2)+"\n")
 ref=json.loads(ref_file.read_text())
 assert ref["orbital_engine"]=="Forte2"
+if "--orbitals-only" in sys.argv[4:]:
+    sys.exit(0)
 if nel<=1:
     evar=ref["casscf_total_energy_Eh"]
     pt=0.; ndets=1; s2=spin*(spin+2)/4
