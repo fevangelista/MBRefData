@@ -9,10 +9,9 @@ import sys
 
 import forte2
 import numpy as np
-import pyscf
-from pyscf import ao2mo, gto, mcscf, scf, symm
-from pyscf.data.elements import charge
-from pyscf.fci import addons as fci_addons
+from forte2.jkbuilder.mointegrals import RestrictedMOIntegrals
+from forte2.symmetry.sym_utils import COTTON_LABELS, get_symmetry_ops
+from scipy.linalg import eigh
 from forte2.base_classes import DavidsonLiuParams, SelectedCIParams
 from forte2.lib.det import Determinant
 from forte2.sci.sci import _SelectedCISingleStateSolver
@@ -28,84 +27,61 @@ dest=root/"atoms"/name if atomic else root/name/f"R-{r:.3f}"
 dest.mkdir(parents=True,exist_ok=True)
 group="D2h" if atomic or atoms[0]==atoms[-1] else "C2v"
 geom=[(a,(0,0,0 if atomic else (i-.5)*r)) for i,a in enumerate(atoms)]
-basis_data=json.loads((root/"basis.json").read_text())["elements"]
-def shells(a):
-    out=[]
-    for sh in basis_data[str(charge(a))]["electron_shells"]:
-        ls=sh["angular_momentum"]
-        assert len(ls)==1
-        out.append([ls[0],*[[float(ex),*[float(c[i]) for c in sh["coefficients"]]]
-                            for i,ex in enumerate(sh["exponents"])]])
-    return out
+os.chdir(root)
 spin=spec["multiplicity"]-1
-mol=gto.M(atom=geom,basis={a:shells(a) for a in atoms},unit="Angstrom",symmetry=group,
-          charge=spec["charge"],spin=spin,verbose=4)
-n=mol.nao
-target=symm.irrep_name2id(group,spec["irrep"])
+xyz="\n".join(f"{a} {x} {y} {z}" for a,(x,y,z) in geom)
+system=forte2.System(xyz=xyz,unit="angstrom",basis_set="basis.json",symmetry=False,
+                     cholesky_tei=True,cholesky_tol=1e-12)
+system.point_group=group.upper()
+system.symmetry=True
+positions=system.atomic_positions
+for op,matrix in get_symmetry_ops(system.point_group).items():
+    matches=np.linalg.norm((positions@matrix.T)[:,None,:]-positions[None,:,:],axis=2)<1e-8
+    assert np.all(matches.sum(axis=0)==1) and np.all(matches.sum(axis=1)==1)
+    system.atom_map[op]=matches.argmax(axis=1)
+n=system.nbf
+nel=int(system.Zsum)-spec["charge"]
+na,nb=(nel+spin)//2,(nel-spin)//2
+target=COTTON_LABELS[system.point_group][spec["irrep"].lower()]
 archive=dest/"hamiltonian.npz"
 ref_file=dest/"reference.json"
 if not ref_file.exists():
-    heavy=sum(charge(a)>2 for a in atoms)
-    mf=scf.ROHF(mol) if spin else scf.RHF(mol)
-    mf.conv_tol=1e-12
-    if mol.nelectron:
-        mf.kernel()
-        if not mf.converged:
-            mf=mf.newton()
-            mf.kernel()
-        assert mf.converged
-    exact=mol.nelectron<=1
-    if exact:
-        h=mf.get_hcore()
-        from scipy.linalg import eigh
-        e,c=eigh(h,mol.intor("int1e_ovlp"))
-        ehf=ecas=float(e[0]*mol.nelectron+mol.energy_nuc())
-        ncas,core=1,0
+    core=sum(a not in ("H","He") for a in atoms)
+    ncas=len(atoms)+3*core
+    if nel<=1:
+        ehf=ecas=float(nel*eigh(system.ints_hcore(),system.ints_overlap(),eigvals_only=True)[0]+system.nuclear_repulsion)
     else:
-        core=heavy
-        ncas=len(atoms)+3*heavy
-        ne=mol.nelectron-2*core
-        if ne==0: # Core-only ionic fragments
-            c=mf.mo_coeff
-            ehf=ecas=float(mf.e_tot)
-        else:
-            if atomic:
-                cas={"Ag":1}
-                if heavy: cas.update(B1u=1,B2u=1,B3u=1)
-                core_ir={"Ag":core}
-            elif group=="C2v":
-                cas={"A1":len(atoms)+heavy,"B1":heavy,"B2":heavy}
-                core_ir={"A1":core}
-            else:
-                cas={"Ag":1+heavy//2,"B1u":1+heavy//2}
-                if heavy: cas.update(B2g=1,B3g=1,B2u=1,B3u=1)
-                core_ir={"Ag":heavy//2,"B1u":heavy//2}
-            mc=mcscf.CASSCF(mf,ncas,ne)
-            mc.fcisolver.wfnsym=target
-            mc.fix_spin_(shift=0.5,ss=spin*(spin+2)/4)
-            mc.conv_tol=1e-11
-            mc.max_cycle_macro=160
-            mos=mcscf.sort_mo_by_irrep(mc,mf.mo_coeff,cas,core_ir)
-            mc.kernel(mos)
-            if not mc.converged:
-                mc=mc.newton()
-                mc.kernel(mc.mo_coeff,mc.ci)
-            assert mc.converged
-            c=mc.mo_coeff
-            ehf,ecas=float(mf.e_tot),float(mc.e_tot)
-    orb=np.zeros(n,dtype=int) if exact else symm.label_orb_symm(mol,mol.irrep_id,mol.symm_orb,c)
+        opts=dict(charge=spec["charge"],e_tol=1e-11,d_tol=1e-8,maxiter=400)
+        hf=(forte2.ROHF(ms=spin/2,**opts) if spin else forte2.RHF(**opts))(system)
+        hf.run()
+        assert hf.converged
+        ehf=float(hf.E)
+        subs=[f"{a}({shell})" for a in dict.fromkeys(atoms)
+              for shell in (("1s",) if a in ("H","He") else ("2s","2p"))]
+        avas=forte2.AVAS(subspace=subs,cas=(nel-2*core,ncas))(hf)
+        ci=forte2.CISolver(forte2.State(nel=nel,multiplicity=spin+1,ms=spin/2,symmetry=target,symmetry_label=spec["irrep"]))
+        mc=forte2.MCOptimizer(ci,final_orbitals="semicanonical",e_tol=1e-11,g_tol=1e-7,maxiter=500)(avas)
+        mc.run()
+        assert mc.converged
+        ecas=float(mc.E)
+        active=list(mc.mo_space.active_indices)
+        inactive=list(mc.mo_space.core_indices)
+        assert len(inactive)==core and len(active)==ncas
+        order=inactive+active+[i for i in range(n) if i not in inactive+active]
+        C=mc.mos.C[0][:,order]
+        orb=np.asarray(mc.mos.irrep_indices[0])[order]
+        ints=RestrictedMOIntegrals(system,C,range(n))
+        np.savez_compressed(archive,h=ints.H,V=ints.V,C=C,orb=orb)
     ref=dict(species=name,geometry_angstrom=geom,r_angstrom=None if atomic else r,
-             charge=spec["charge"],multiplicity=spin+1,irrep=spec["irrep"],electrons=mol.nelectron,
-             nuclear_repulsion_Eh=mol.energy_nuc(),rhf_or_rohf_total_energy_Eh=ehf,
+             charge=spec["charge"],multiplicity=spin+1,irrep=spec["irrep"],electrons=nel,
+             nuclear_repulsion_Eh=float(system.nuclear_repulsion),rhf_or_rohf_total_energy_Eh=ehf,
              casscf_total_energy_Eh=ecas,spatial_orbitals=n,casscf_core_orbitals=core,
-             casscf_active_orbitals=ncas,frozen_hbci_orbitals=0,pyscf_version=pyscf.__version__)
-    if not exact:
-        h=c.T@mf.get_hcore()@c
-        eri=ao2mo.restore(1,ao2mo.kernel(mol,c),n)
-        np.savez_compressed(archive,h=h,V=eri.transpose(0,2,1,3),C=c,orb=orb)
+             casscf_active_orbitals=ncas,frozen_hbci_orbitals=0,orbital_engine="Forte2",
+             integral_engine="Forte2",cholesky_threshold=1e-12)
     ref_file.write_text(json.dumps(ref,indent=2)+"\n")
 ref=json.loads(ref_file.read_text())
-if mol.nelectron<=1:
+assert ref["orbital_engine"]=="Forte2"
+if nel<=1:
     evar=ref["casscf_total_energy_Eh"]
     pt=0.; ndets=1; s2=spin*(spin+2)/4
 else:
@@ -115,8 +91,8 @@ else:
         ints=SimpleNamespace(H=z["h"],V=np.ascontiguousarray(z["V"]),E=ref["nuclear_repulsion_Eh"],system=SimpleNamespace(point_group=group.upper()))
     occ=range(core,core+ncas)
     seeds=[]
-    for aa in combinations(occ,mol.nelec[0]-core):
-        for bb in combinations(occ,mol.nelec[1]-core):
+    for aa in combinations(occ,na-core):
+        for bb in combinations(occ,nb-core):
             ir=0
             for i in aa+bb: ir^=orb[i]
             if ir!=target: continue
@@ -126,7 +102,7 @@ else:
             seeds.append(d)
     assert seeds
     solver=_SelectedCISingleStateSolver(mo_space=forte2.MOSpace(nmo=n,active_orbitals=list(range(n))),
-        state=forte2.State(nel=mol.nelectron,multiplicity=spin+1,ms=spin/2,symmetry=target,symmetry_label=spec["irrep"]),
+        state=forte2.State(nel=nel,multiplicity=spin+1,ms=spin/2,symmetry=target,symmetry_label=spec["irrep"]),
         ints=ints,nroot=1,active_orbsym=[orb],sci_params=SelectedCIParams(guess_dets=seeds,
         num_batches_per_thread=int(os.getenv("HBCI_BATCHES_PER_THREAD","4")),
         var_threshold=eps,pt2_threshold=eps/10,e_tol=1e-12,maxcycle=250),

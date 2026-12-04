@@ -24,6 +24,7 @@ def point(name,r,eps):
                 subprocess.run([sys.executable,"-u",str(root/"compute.py"),name,str(r),str(eps)],
                                stdout=out,stderr=subprocess.STDOUT,check=True)
         row=json.loads(path.read_text())
+        assert row["orbital_engine"]=="Forte2"
         assert row["species"]==name and row["epsilon"]==eps
         latest=dest/"results.json"
         if not latest.exists() or json.loads(latest.read_text())["epsilon"]>=eps:
