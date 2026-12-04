@@ -9,3 +9,5 @@ The 51 distances from 0.60 to 4.50 Å match the HF/6-31G grid for direct compari
 [solve.py](solve.py) diagonalizes the full spin-adapted space by symmetry with Harrison–Zarrabian and Davidson–Liu. Each completed block must have a directly evaluated residual below 1e-8 Eh. The index takes B1 for Π only when the B2 partner agrees within 1e-8 Eh. The two components count as one term. Empty term lists indicate pending FCI energies.
 
 In a Forte2 environment run `python prepare_grid.py` to prepare missing points, then `python -u run_grid.py` to run missing FCI blocks. The queue begins at 0.95 Å, followed by 1.50 and 4.50 Å. Each spin and irrep has a separate raw log and JSON record. The dedicated workstation collector publishes completed blocks independently of the C₂ campaign.
+
+The 0.95 Å singlet A₁ pilot used Forte2 `69ed51ce`. Subsequent HF jobs use PR 316 at `a654c171` after comparing the reduced-space energy and the full-space Hamiltonian action. Each block records its solver revision. [Timings and numerical checks](benchmarks/pr316/README.md)

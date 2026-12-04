@@ -34,7 +34,7 @@ with np.load(p/"hamiltonian.npz") as a:
     idx=np.empty((len(orb),len(orb)),int)
     idx[i,j]=idx[j,i]=np.arange(len(i))
     V=np.ascontiguousarray(pair[idx[:,:,None,None],idx[None,None,:,:]].transpose(0,2,1,3))
-    ints=SimpleNamespace(E=float(a["scalar_Eh"]),H=a["h"],V=V)
+    ints=SimpleNamespace(E=float(a["scalar_Eh"]),H=a["h"],V=V,system=SimpleNamespace(point_group="C2V"))
 solver=_CISingleStateSolver(mo_space=forte2.MOSpace(nmo=len(orb),active_orbitals=list(range(len(orb)))),
     state=forte2.State(nel=8,multiplicity=mult,ms=(mult-1)//2,symmetry=("A1","A2","B1","B2").index(label),symmetry_label=label),
     ints=ints,nroot=1,active_orbsym=[orb.tolist()],ci_params=CIParams(ci_algorithm="hz",ci_builder_memory=1024),
