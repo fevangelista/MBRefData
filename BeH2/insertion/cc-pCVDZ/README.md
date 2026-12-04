@@ -15,3 +15,9 @@ Run `python run.py R` with the Forte2 environment and redirect output to the geo
 ## Refined gaps
 
 The completed scan contains 46 geometries and 368 state energies. The smallest sampled ¹A₁ root-1-to-root-2 gap is 0.039939543181 Eh at R = 2.84 bohr. The corresponding ³A₁ gap is 0.013336673998 Eh at R = 3.03 bohr. Both minima have computed neighbors on each side at 0.01-bohr spacing. [Singlet minimum](R-2.84/results.json) · [Triplet minimum](R-3.03/results.json)
+
+## Curves and natural occupations
+
+[Energy curves (PDF)](energy-curves.pdf) · [Natural occupations (PDF)](natural-occupations.pdf) · [Plotting script](plot.py)
+
+The dashed line in each panel marks the minimum sampled gap between the two lowest roots of that spin. Occupation labels give the rank of a spin-summed natural occupation at each geometry. All 28 are shown. Lines connect calculated points.
