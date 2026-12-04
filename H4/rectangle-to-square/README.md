@@ -12,6 +12,6 @@ Forte2 solves the two lowest roots in every populated D₂ₕ symmetry block for
 
 Run `python scan.py 6-31G` followed by `python scan.py cc-pVDZ` in a Forte2 environment. The per-point directory contains the coordinates, solver output, results and compressed Hamiltonian. The latter stores the AO-to-MO coefficient matrix C, one-electron matrix h, two-electron array V in Forte2 physicists’ order, nuclear repulsion scalar_Eh and D₂ₕ orbital indices. The basis JSON files contain the Basis Set Exchange hydrogen shells and their provenance.
 
-Run `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python verify.py BASIS` in a PySCF environment for each basis. It builds fresh integrals from the XYZ coordinates, diagonalizes in an orthonormal AO basis, checks spin and compares the selected energies. The basis index records the largest absolute difference at each geometry. [FCI driver](run.py) · [Independent verification](verify.py)
+Run `python verify.py BASIS` in a Forte2 environment to rediagonalize the archived Hamiltonians. The small 6-31G blocks use dense spin-adapted diagonalization. The cc-pVDZ blocks use Davidson–Liu. [FCI driver](run.py) · [Verification](verify.py)
 
 At the square, the lowest triplet is ³B₁g. The next triplet has degenerate B₂u and B₃u components. The index retains both, for five entries at the square and four at each rectangle. In 6-31G the singlet–triplet ground-state gap at the square is 0.013828300332 Eh. In cc-pVDZ it is 0.005080148523 Eh.
