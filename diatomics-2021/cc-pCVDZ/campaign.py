@@ -2,6 +2,7 @@
 import fcntl
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from fit import fit
@@ -20,7 +21,13 @@ def point(name,r,eps):
     with (dest/".lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         if not path.exists():
-            with (dest/(stem+".out")).open("w") as out:
+            log=dest/(stem+".out")
+            if log.exists():
+                attempt=1
+                while log.with_suffix(f".attempt-{attempt}.out").exists():
+                    attempt+=1
+                shutil.copyfile(log,log.with_suffix(f".attempt-{attempt}.out"))
+            with log.open("w") as out:
                 subprocess.run([sys.executable,"-u",str(root/"compute.py"),name,str(r),str(eps)],
                                stdout=out,stderr=subprocess.STDOUT,check=True)
         row=json.loads(path.read_text())
