@@ -84,6 +84,9 @@ assert ref["orbital_engine"]=="Forte2"
 if "--orbitals-only" in sys.argv[4:]:
     sys.exit(0)
 selection_energy_tolerance=float(os.getenv("HBCI_SELECTION_ENERGY_TOL","1e-12"))
+selection_batches=int(os.getenv("HBCI_BATCHES_PER_THREAD","4"))
+# The production full-node workers on both Sparks use 20 OpenMP threads.
+final_batches=64 if os.getenv("OMP_NUM_THREADS")=="20" else selection_batches
 if nel<=1:
     evar=ref["casscf_total_energy_Eh"]
     pt=0.; ndets=1; s2=spin*(spin+2)/4
@@ -107,7 +110,7 @@ else:
     solver=_SelectedCISingleStateSolver(mo_space=forte2.MOSpace(nmo=n,active_orbitals=list(range(n))),
         state=forte2.State(nel=nel,multiplicity=spin+1,ms=spin/2,symmetry=target,symmetry_label=spec["irrep"]),
         ints=ints,nroot=1,active_orbsym=[orb],sci_params=SelectedCIParams(guess_dets=seeds,
-        num_batches_per_thread=int(os.getenv("HBCI_BATCHES_PER_THREAD","4")),
+        num_batches_per_thread=selection_batches,
         var_threshold=eps,pt2_threshold=eps/10,e_tol=selection_energy_tolerance,maxcycle=250),
         davidson_liu_params=DavidsonLiuParams(e_tol=1e-11,r_tol=5e-8,basis_per_root=20,collapse_per_root=4,maxiter=300),
         die_if_not_converged=True)
@@ -116,10 +119,12 @@ else:
     assert solver.eigensolver.converged and helper.num_new_dets_var()==0
     s2=float(helper.compute_spin2()[0])
     assert abs(s2-spin*(spin+2)/4)<1e-4,(s2,spin)
+    helper.set_num_batches_per_thread(final_batches)
     helper.select_hbci(float("inf"),0.)
     evar=float(solver.e_var[0]);pt=float(helper.ept2_pt()[0]);ndets=helper.ndets()
 row=dict(**ref,selection_energy_tolerance=selection_energy_tolerance,epsilon=eps,total_energy_Eh=evar+pt,variational_Eh=evar,pt2_Eh=pt,
-         determinants=ndets,batches_per_thread=int(os.getenv("HBCI_BATCHES_PER_THREAD","4")),spin_squared=s2,host=socket.gethostname(),
+         determinants=ndets,batches_per_thread=selection_batches,
+         final_pt2_batches_per_thread=final_batches if nel>1 else None,spin_squared=s2,host=socket.gethostname(),
          forte2_revision=subprocess.check_output(["git","-C",str(Path(forte2.__file__).parent),"rev-parse","HEAD"],text=True).strip())
 path=dest/f"epsilon-{eps:.6g}.json"
 tmp=path.with_suffix(".tmp");tmp.write_text(json.dumps(row,indent=2,allow_nan=False)+"\n");tmp.replace(path)
