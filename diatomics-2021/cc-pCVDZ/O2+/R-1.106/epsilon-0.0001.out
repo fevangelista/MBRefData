@@ -1,0 +1,464 @@
+============================================================================
+Content of /home/francesco/MBRefData-runs/diatomics2021/dz-forte2/compute.py
+============================================================================
+"""Prepare a full-valence CASSCF reference and run one all-electron HBCI threshold."""
+from itertools import combinations
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+
+import forte2
+import numpy as np
+from forte2.jkbuilder.mointegrals import RestrictedMOIntegrals
+from forte2.symmetry.sym_utils import COTTON_LABELS, get_symmetry_ops
+from scipy.linalg import eigh
+from forte2.base_classes import DavidsonLiuParams, SelectedCIParams
+from forte2.lib.det import Determinant
+from forte2.sci.sci import _SelectedCISingleStateSolver
+from types import SimpleNamespace
+
+root=Path(__file__).resolve().parent
+cfg=json.loads((root/"input.json").read_text())
+name,r,eps=sys.argv[1],float(sys.argv[2]),float(sys.argv[3])
+atomic=r==0
+spec=cfg["fragments" if atomic else "molecules"][name]
+atoms=spec["atoms"]
+dest=root/"atoms"/name if atomic else root/name/f"R-{r:.3f}"
+dest.mkdir(parents=True,exist_ok=True)
+group="D2h" if atomic or atoms[0]==atoms[-1] else "C2v"
+geom=[(a,(0,0,0 if atomic else (i-.5)*r)) for i,a in enumerate(atoms)]
+os.chdir(root)
+spin=spec["multiplicity"]-1
+xyz="\n".join(f"{a} {x} {y} {z}" for a,(x,y,z) in geom)
+system=forte2.System(xyz=xyz,unit="angstrom",basis_set="basis.json",symmetry=False,
+                     cholesky_tei=True,cholesky_tol=1e-12)
+system.point_group=group.upper()
+system.symmetry=True
+positions=system.atomic_positions
+for op,matrix in get_symmetry_ops(system.point_group).items():
+    matches=np.linalg.norm((positions@matrix.T)[:,None,:]-positions[None,:,:],axis=2)<1e-8
+    assert np.all(matches.sum(axis=0)==1) and np.all(matches.sum(axis=1)==1)
+    system.atom_map[op]=matches.argmax(axis=1)
+n=system.nbf
+nel=int(system.Zsum)-spec["charge"]
+na,nb=(nel+spin)//2,(nel-spin)//2
+target=COTTON_LABELS[system.point_group][spec["irrep"].lower()]
+archive=dest/"hamiltonian.npz"
+ref_file=dest/"reference.json"
+if not ref_file.exists():
+    core=sum(a not in ("H","He") for a in atoms)
+    ncas=len(atoms)+3*core
+    if nel<=1:
+        ehf=ecas=float(nel*eigh(system.ints_hcore(),system.ints_overlap(),eigvals_only=True)[0]+system.nuclear_repulsion)
+    else:
+        opts=dict(charge=spec["charge"],e_tol=1e-11,d_tol=1e-8,maxiter=400)
+        hf=(forte2.ROHF(ms=spin/2,**opts) if spin else forte2.RHF(**opts))(system)
+        hf.run()
+        assert hf.converged
+        ehf=float(hf.E)
+        subs=[f"{a}({shell})" for a in dict.fromkeys(atoms)
+              for shell in (("1s",) if a in ("H","He") else ("2s","2p"))]
+        avas=forte2.AVAS(subspace=subs,cas=(nel-2*core,ncas))(hf)
+        ci=forte2.CISolver(forte2.State(nel=nel,multiplicity=spin+1,ms=spin/2,symmetry=target,symmetry_label=spec["irrep"]))
+        mc=forte2.MCOptimizer(ci,final_orbitals="semicanonical",e_tol=1e-11,g_tol=1e-7,maxiter=500)(avas)
+        mc.run()
+        assert mc.converged
+        ecas=float(mc.E)
+        active=list(mc.mo_space.active_indices)
+        inactive=list(mc.mo_space.core_indices)
+        assert len(inactive)==core and len(active)==ncas
+        order=inactive+active+[i for i in range(n) if i not in inactive+active]
+        C=mc.mos.C[0][:,order]
+        orb=np.asarray(mc.mos.irrep_indices[0])[order]
+        ints=RestrictedMOIntegrals(system,C,range(n))
+        np.savez_compressed(archive,h=ints.H,V=ints.V,C=C,orb=orb)
+    ref=dict(species=name,geometry_angstrom=geom,r_angstrom=None if atomic else r,
+             charge=spec["charge"],multiplicity=spin+1,irrep=spec["irrep"],electrons=nel,
+             nuclear_repulsion_Eh=float(system.nuclear_repulsion),rhf_or_rohf_total_energy_Eh=ehf,
+             casscf_total_energy_Eh=ecas,spatial_orbitals=n,casscf_core_orbitals=core,
+             casscf_active_orbitals=ncas,frozen_hbci_orbitals=0,orbital_engine="Forte2",
+             integral_engine="Forte2",cholesky_threshold=1e-12)
+    ref_file.write_text(json.dumps(ref,indent=2)+"\n")
+ref=json.loads(ref_file.read_text())
+assert ref["orbital_engine"]=="Forte2"
+if "--orbitals-only" in sys.argv[4:]:
+    sys.exit(0)
+if nel<=1:
+    evar=ref["casscf_total_energy_Eh"]
+    pt=0.; ndets=1; s2=spin*(spin+2)/4
+else:
+    core=ref["casscf_core_orbitals"]; ncas=ref["casscf_active_orbitals"]
+    with np.load(archive) as z:
+        orb=z["orb"].tolist()
+        ints=SimpleNamespace(H=z["h"],V=np.ascontiguousarray(z["V"]),E=ref["nuclear_repulsion_Eh"],system=SimpleNamespace(point_group=group.upper()))
+    occ=range(core,core+ncas)
+    seeds=[]
+    for aa in combinations(occ,na-core):
+        for bb in combinations(occ,nb-core):
+            ir=0
+            for i in aa+bb: ir^=orb[i]
+            if ir!=target: continue
+            d=Determinant.zero()
+            for i in (*range(core),*aa): d.set_na(i,True)
+            for i in (*range(core),*bb): d.set_nb(i,True)
+            seeds.append(d)
+    assert seeds
+    solver=_SelectedCISingleStateSolver(mo_space=forte2.MOSpace(nmo=n,active_orbitals=list(range(n))),
+        state=forte2.State(nel=nel,multiplicity=spin+1,ms=spin/2,symmetry=target,symmetry_label=spec["irrep"]),
+        ints=ints,nroot=1,active_orbsym=[orb],sci_params=SelectedCIParams(guess_dets=seeds,
+        num_batches_per_thread=int(os.getenv("HBCI_BATCHES_PER_THREAD","4")),
+        var_threshold=eps,pt2_threshold=eps/10,e_tol=1e-12,maxcycle=250),
+        davidson_liu_params=DavidsonLiuParams(e_tol=1e-11,r_tol=5e-8,basis_per_root=20,collapse_per_root=4,maxiter=300),
+        die_if_not_converged=True)
+    solver.run()
+    helper=solver.sci_helper
+    assert solver.eigensolver.converged and helper.num_new_dets_var()==0
+    helper.select_hbci(float("inf"),0.)
+    evar=float(solver.e_var[0]);pt=float(helper.ept2_pt()[0]);ndets=helper.ndets()
+    s2=float(helper.compute_spin2()[0])
+    assert abs(s2-spin*(spin+2)/4)<1e-4,(s2,spin)
+row=dict(**ref,epsilon=eps,total_energy_Eh=evar+pt,variational_Eh=evar,pt2_Eh=pt,
+         determinants=ndets,batches_per_thread=int(os.getenv("HBCI_BATCHES_PER_THREAD","4")),spin_squared=s2,host=socket.gethostname(),
+         forte2_revision=subprocess.check_output(["git","-C",str(Path(forte2.__file__).parent),"rev-parse","HEAD"],text=True).strip())
+path=dest/f"epsilon-{eps:.6g}.json"
+tmp=path.with_suffix(".tmp");tmp.write_text(json.dumps(row,indent=2,allow_nan=False)+"\n");tmp.replace(path)
+
+============================================================================
+forte2: using 2 threads for parallel sections
+Point group symmetry detection not performed. Running in C1 symmetry.
+Principal Atomic Positions (angstrom):
+   O      0.0000000000     0.0000000000    -0.5530000000
+   O      0.0000000000     0.0000000000     0.5530000000
+Parsed 2 atoms with basis set of 36 functions.
+  Max eigenvalue: 3.682e+00
+  Min eigenvalue: 8.699e-03
+  Condition number: 4.233e+02
+  Inverse condition number: 2.362e-03
+  Number of discarded eigenvalues: 0
+  Number of kept eigenvalues: 36
+  Largest discarded eigenvalue: 0.000e+00
+  Smallest kept eigenvalue: 8.699e-03
+Number of electrons: 15
+Number of alpha electrons: 8
+Number of beta electrons: 7
+Ms: 0.5
+Total charge: 1
+Number of basis functions: 36
+Number of orthogonalized basis functions: 36
+Number of auxiliary basis functions: None
+Energy convergence criterion: 1.000000e-11
+Density convergence criterion: 1.000000e-08
+DIIS acceleration: True
+
+==> ROHF SCF ROUTINE <==
+Building B tensor using Cholesky decomposition
+Temporary memory requirement for 4-index integrals: 0.01 GB
+Memory requirements: 0.01 GB (doubled due to storing B_nPm)
+Number of system basis functions: 36
+Number of auxiliary basis functions: 490
+=================================================================================
+Iter               Energy           ΔE       ||ΔD||  ||AO grad||      <S^2>  DIIS
+---------------------------------------------------------------------------------
+   1    -149.170068184507  -1.8893e-02   4.5184e-01   3.9723e-01    0.75000     S
+   2    -149.170912431944  -8.4425e-04   1.3447e-01   5.4050e-02    0.75000   S/E
+   3    -149.170971071120  -5.8639e-05   2.8495e-02   1.1090e-02    0.75000   S/E
+   4    -149.170974425622  -3.3545e-06   8.3670e-03   2.7367e-03    0.75000   S/E
+   5    -149.170974452372  -2.6749e-08   6.7066e-04   2.3784e-04    0.75000   S/E
+   6    -149.170974452875  -5.0292e-10   1.1818e-04   3.0817e-05    0.75000   S/E
+   7    -149.170974452881  -5.8549e-12   1.1451e-05   3.1009e-06    0.75000   S/E
+   8    -149.170974452881  -2.5580e-13   9.7281e-07   2.9561e-07    0.75000   S/E
+   9    -149.170974452881   1.4211e-13   7.5715e-08   2.5640e-08    0.75000   S/E
+  10    -149.170974452881  -2.2737e-13   8.5592e-09   2.5268e-09    0.75000   S/E
+=================================================================================
+ROHF iterations converged
+
+Final ROHF Energy:    -149.170974452881
+ROHF time: 0.21 seconds
+HF determinant symmetry: b2g
+---------------------
+Orbital Energies [Eh]
+---------------------
+Doubly Occupied:
+
+0    (ag) -21.275473   1    (b1u) -21.273717   2    (ag) -2.260940    3    (b1u) -1.529492    4    (ag) -1.242007    
+5    (b3u) -1.235235    6    (b2u) -1.176873    
+
+Singly Occupied:
+
+7    (b2g) -0.640737    
+
+Virtual:
+
+8    (b3g) -0.381417    9    (b1u) 0.171243     10   (b3u) 0.671464     11   (b2u) 0.678884     12   (ag) 0.685108     
+13   (b1u) 0.696698     14   (b2g) 0.812601     15   (ag) 0.824028     16   (b3g) 0.834105     17   (b1u) 1.490829     
+18   (b2u) 1.939110     19   (b3u) 1.942427     20   (b1g) 2.135682     21   (ag) 2.135715     22   (b1u) 2.597907     
+23   (au) 2.597909     24   (ag) 2.974743     25   (b3g) 3.382292     26   (b2g) 3.394027     27   (b1u) 3.725571     
+28   (ag) 33.298043    29   (b1u) 33.966512    30   (ag) 38.358572    31   (b2u) 38.423713    32   (b3u) 38.430782    
+33   (b3g) 38.580204    34   (b2g) 38.587728    35   (b1u) 39.843852    
+
+AO Composition of doubly occupied MOs (HOMO-3 to HOMO):
+# MO  (AO) label : coeff                      
+4     O2 2pz (22): -0.7059      O1 2pz (4): +0.7059       O1 2s (1): -0.2577        O2 2s (19): -0.2577       O2 3pz (25): +0.1361     
+5     O1 2px (5): +0.7031       O2 2px (23): +0.7031      O1 3px (8): -0.0905       O2 3px (26): -0.0905      O1 3dxz (12): +0.0425    
+6     O2 2py (21): -0.6766      O1 2py (3): -0.6766       O2 3py (24): +0.0626      O1 3py (6): +0.0626       O2 3dyz (28): +0.0498    
+
+AO Composition of singly occupied MOs:
+# MO  (AO) label : coeff                      
+7     O1 2px (5): +0.8397       O2 2px (23): -0.8397      O1 3px (8): -0.0274       O2 3px (26): +0.0274      O1 3dxz (12): -0.0061    
+
+AO Composition of MOs (LUMO to LUMO+5):
+# MO  (AO) label : coeff                      
+8     O2 2py (21): +0.7455      O1 2py (3): -0.7455       O1 3py (6): -0.1300       O2 3py (24): +0.1300      O1 3dyz (10): +0.0085    
+9     O2 3s (20): +1.4422       O1 3s (2): -1.4422        O1 3pz (7): -1.1124       O2 3pz (25): -1.1124      O2 2pz (22): -0.6080     
+10    O1 3px (8): +1.0647       O2 3px (26): +1.0647      O1 2px (5): -0.9332       O2 2px (23): -0.9332      O2 3dxz (30): +0.0586    
+11    O2 3py (24): -1.0654      O1 3py (6): -1.0654       O2 2py (21): +0.9478      O1 2py (3): +0.9478       O2 3dyz (28): -0.0664    
+12    O1 3pz (7): -1.1837       O2 3pz (25): +1.1837      O2 2pz (22): -0.7128      O1 2pz (4): +0.7128       O1 2s (1): +0.5664       
+*** AVAS will take all singly occupied orbitals to be active! ***
+AVAS: converted cas=(11, 8) into num_active_docc=5, num_active_uocc=2
+
+AVAS: parsing the subspace specification...
+The following AOs from the minimal AO basis will be used to build the AVAS projector:
+(AO and atom labels are 0-indexed, whereas relative atom indices are 1-indexed, e.g., C1 is the first carbon atom.)
+=========================================
+AO    Atom  Label AO label   Coefficient 
+-----------------------------------------
+1     0     O1    2s         1.000000    
+6     1     O2    2s         1.000000    
+2     0     O1    2py        1.000000    
+3     0     O1    2pz        1.000000    
+4     0     O1    2px        1.000000    
+7     1     O2    2py        1.000000    
+8     1     O2    2pz        1.000000    
+9     1     O2    2px        1.000000    
+-----------------------------------------
+Number of subspace orbitals: 8 
+=========================================
+
+AVAS: building the AVAS projector...
+
+MOs with significant overlap with the subspace (> 1.00e-3):
+(MOs are 0-indexed)
+These are the diagonal elements of C.T @ Pao @ C (the projected overlap matrix),
+which will be used to select the AVAS orbitals if diagonalize=False, 
+otherwise the eigenvalues of the projected overlap matrix will be used.)
+
+==================
+# MO  <phi|P|phi> 
+------------------
+0     0.004285    
+1     0.019922    
+2     0.980165    
+3     0.996488    
+4     0.978254    
+5     0.986699    
+6     0.988867    
+7     0.999272    
+8     0.991076    
+9     0.807242    
+10    0.008943    
+11    0.005003    
+12    0.027336    
+13    0.139632    
+15    0.008564    
+16    0.008286    
+17    0.031076    
+18    0.005300    
+19    0.003528    
+27    0.004309    
+==================
+AO Composition of MOs with significant overlap:
+# MO  (AO) label : coeff                      
+0     O1 1s (0) b: +0.7073      O1 1s (0) a: +0.7073      O1 2pz (4) a: +0.0018     O1 2pz (4) b: -0.0018     O1 3pz (7) b: +0.0014    
+1     O1 1s (0) b: -0.7077      O1 1s (0) a: +0.7077      O1 3s (2) b: +0.0028      O1 3s (2) a: -0.0028      O1 3pz (7) b: -0.0025    
+2     O1 2s (1) a: +0.6933      O1 2s (1) b: +0.6933      O1 2pz (4) b: -0.2938     O1 2pz (4) a: +0.2938     O1 3s (2) a: -0.1833     
+3     O1 2s (1) a: -0.7531      O1 2s (1) b: +0.7531      O1 2pz (4) a: +0.2573     O1 2pz (4) b: +0.2573     O1 3pz (7) a: -0.0868    
+4     O1 2pz (4) b: -0.7059     O1 2pz (4) a: +0.7059     O1 2s (1) a: -0.2577      O1 2s (1) b: -0.2577      O1 3pz (7) b: +0.1361    
+5     O1 2px (5) a: +0.7031     O1 2px (5) b: +0.7031     O1 3px (8) a: -0.0905     O1 3px (8) b: -0.0905     O1 3dxz (12) a: +0.0425  
+6     O1 2py (3) b: -0.6766     O1 2py (3) a: -0.6766     O1 3py (6) b: +0.0626     O1 3py (6) a: +0.0626     O1 3dyz (10) b: +0.0498  
+7     O1 2px (5) a: +0.8397     O1 2px (5) b: -0.8397     O1 3px (8) a: -0.0274     O1 3px (8) b: +0.0274     O1 3dxz (12) a: -0.0061  
+8     O1 2py (3) b: +0.7455     O1 2py (3) a: -0.7455     O1 3py (6) a: -0.1300     O1 3py (6) b: +0.1300     O1 3dyz (10) a: +0.0085  
+9     O1 3s (2) b: +1.4422      O1 3s (2) a: -1.4422      O1 3pz (7) a: -1.1124     O1 3pz (7) b: -1.1124     O1 2pz (4) b: -0.6080    
+10    O1 3px (8) a: +1.0647     O1 3px (8) b: +1.0647     O1 2px (5) a: -0.9332     O1 2px (5) b: -0.9332     O1 3dxz (12) b: +0.0586  
+11    O1 3py (6) b: -1.0654     O1 3py (6) a: -1.0654     O1 2py (3) b: +0.9478     O1 2py (3) a: +0.9478     O1 3dyz (10) b: -0.0664  
+12    O1 3pz (7) a: -1.1837     O1 3pz (7) b: +1.1837     O1 2pz (4) b: -0.7128     O1 2pz (4) a: +0.7128     O1 2s (1) a: +0.5664     
+13    O1 3pz (7) a: +1.8361     O1 3pz (7) b: +1.8361     O1 3s (2) a: +1.1483      O1 3s (2) b: -1.1483      O1 2pz (4) a: -1.0337    
+15    O1 3s (2) b: +2.1186      O1 3s (2) a: +2.1186      O1 2s (1) b: -2.0186      O1 2s (1) a: -2.0186      O1 1s (0) b: -0.3527     
+16    O1 3py (6) b: -1.5428     O1 3py (6) a: +1.5428     O1 2py (3) b: +0.9596     O1 2py (3) a: -0.9596     O1 4py (15) b: -0.0059   
+17    O1 3s (2) b: -5.6453      O1 3s (2) a: +5.6453      O1 2s (1) b: +2.7362      O1 2s (1) a: -2.7362      O1 3pz (7) a: +1.8884    
+18    O1 3dyz (10) a: -0.6178   O1 3dyz (10) b: +0.6178   O1 2py (3) a: +0.2482     O1 2py (3) b: +0.2482     O1 3py (6) a: -0.1189    
+19    O1 3dxz (12) a: +0.6192   O1 3dxz (12) b: -0.6192   O1 2px (5) a: -0.2281     O1 2px (5) b: -0.2281     O1 3px (8) a: +0.1063    
+27    O1 3s (2) a: -2.5011      O1 3s (2) b: +2.5011      O1 3dz2 (11) a: -1.0955   O1 3dz2 (11) b: +1.0955   O1 3pz (7) a: -0.9205    
+
+diagonalize=True, diagonalizing the projected overlap matrix
+The eigenvalues of the projected overlap matrix will be used to select the AVAS orbitals.
+Sum of eigenvalues of the projected overlap: 6.996031
+
+AVAS: constructing AVAS orbitals using the separate selection method
+
+Sum of eigenvalues of selected orbitals:	6.913875
+Sum of eigenvalues of all orbitals:		6.996031
+------------------------------------------------------------
+AVAS coverage of the subspace:			98.83%
+
+AVAS has chosen the following orbitals:
+=========================
+# ^   eigen *      occ   
+-------------------------
+9     0.979409     0     
+8     0.999427     0     
+-------------------------
+7     -            1 **  
+-------------------------
+6     0.998921     2     
+5     0.996770     2     
+4     0.988867     2     
+3     0.986699     2     
+2     0.963783     2     
+=========================
+^ These indices are internal to the re-sorted AVAS orbitals, and may not correspond to the original MOs.
+* 'eigen': eigenvalue of the projected overlap matrix
+** Singly occupied orbitals (occ = 1) are always selected!
+
+Number of core orbitals:      2
+Number of active orbitals:    8
+
+AVAS: canonicalizing the AVAS orbitals
+
+AO composition of final canonicalized active MOs prepared by AVAS:
+# MO  (AO) label : coeff                      
+2     O1 2s (1) a: +0.6814      O1 2s (1) b: +0.6814      O1 2pz (4) b: -0.3218     O1 2pz (4) a: +0.3218     O1 3s (2) a: -0.1880     
+3     O1 2s (1) a: -0.7529      O1 2s (1) b: +0.7529      O1 2pz (4) a: +0.2573     O1 2pz (4) b: +0.2573     O1 3pz (7) a: -0.0869    
+4     O1 2pz (4) b: +0.6923     O1 2pz (4) a: -0.6923     O1 2s (1) a: +0.2867      O1 2s (1) b: +0.2867      O1 3pz (7) b: -0.1319    
+5     O1 2px (5) a: +0.7031     O1 2px (5) b: +0.7031     O1 3px (8) a: -0.0905     O1 3px (8) b: -0.0905     O1 3dxz (12) a: +0.0425  
+6     O1 2py (3) b: -0.6766     O1 2py (3) a: -0.6766     O1 3py (6) b: +0.0626     O1 3py (6) a: +0.0626     O1 3dyz (10) b: +0.0498  
+7     O1 2px (5) a: +0.8397     O1 2px (5) b: -0.8397     O1 3px (8) a: -0.0274     O1 3px (8) b: +0.0274     O1 3dxz (12) a: -0.0061  
+8     O1 2py (3) b: +0.8301     O1 2py (3) a: -0.8301     O1 3py (6) b: -0.0084     O1 3py (6) a: +0.0084     O1 3dyz (10) a: +0.0013  
+9     O1 2pz (4) b: +0.9942     O1 2pz (4) a: +0.9942     O1 2s (1) a: +0.8472      O1 2s (1) b: -0.8472      O1 1s (0) b: -0.1044     
+ActiveSpaceSolver: mo_space copied from parent method.
+
+GAS information:
+GAS1: size = 8, 
+
+GAS Occupation Configurations:
+==============
+Config.      1
+--------------
+GAS1 α Occ.  6
+GAS1 β Occ.  5
+==============
+=========================
+MO Space        #  
+-------------------------
+Frozen core     0  
+Core            2  
+Active          8  
+Virtual         26 
+Frozen virtual  0  
+-------------------------
+Total           36 
+=========================
+
+# of nonredundant rotations: 52
+
+Entering orbital optimization loop
+
+Convergence criteria ('.' if satisfied, 'x' otherwise):
+  1. RMS(grad)                     < 1.0e-07
+  2. max(abs(E_CI_i - E_CI_old_i)) < 1.0e-11
+  3. abs(E_avg - E_avg_old)        < 1.0e-11
+
+===================================================================================================================
+ Iteration                E_avg                E_orb       ΔE_avg   max(ΔE_ci)    RMS(grad)   #micro     Conv
+-------------------------------------------------------------------------------------------------------------------
+         0      -149.3229597896      -149.3382542581   0.0000e+00   0.0000e+00   4.7811e-04      6/N      xxx
+         1      -149.3388513527      -149.3388699327  -1.5892e-02   1.5892e-02   6.2292e-05      6/N      xxx
+         2      -149.3388714815      -149.3388716618  -2.0129e-05   2.0129e-05   3.7327e-06      6/N      xxx
+         3      -149.3388716838      -149.3388716868  -2.0226e-07   2.0226e-07   2.4297e-07      6/N      xxx
+         4      -149.3388716872      -149.3388716873  -3.4351e-09   3.4351e-09   1.0963e-08      4/Y      .xx
+         5      -149.3388716873      -149.3388716873  -7.1708e-11   7.1708e-11   7.4794e-09      3/Y      .xx
+         6      -149.3388716873      -149.3388716873  -1.5064e-12   1.5064e-12   9.2374e-09      1/Y      ...
+  Final CI      -149.3388716873      -149.3388716873            -            -            -        -         
+===================================================================================================================
+Orbital optimization converged in 6 iterations.
+Final orbital optimized energy: -149.3388716873
+
+After producing the final orbitals, the CI solver converged to
+within threshold 1e-07: max(abs(E_i - E_new_i)) = 0.0000e+00 Eh,
+E_avg - E_avg_new = 0.0000e+00 Eh.
+
+
+CI energy summary:
+================================================================
+  Root  Mult.     Ms  Irrep               Energy          Weight
+----------------------------------------------------------------
+     0      2    0.5      2      -149.3388716873         1.00000
+----------------------------------------------------------------
+Ensemble average energy          -149.3388716873
+================================================================
+
+Natural occupation numbers*:
+=============================================================================================
+Orb     2          3          4          5          6          7          8          9          
+---------------------------------------------------------------------------------------------
+Root 0  1.997309   1.993273   1.969221   1.967651   1.907283   1.031350   0.100199   0.033713   
+=============================================================================================
+* The occupation numbers are sorted in descending order
+  and do not correspond one-to-one to the active MOs.
+
+Top determinants:
+===========================================================================
+Contrib.  #1           #2           #3           #4           #5           
+---------------------------------------------------------------------------
+Root 0    |22222a00>   |22220a20>   |222ab2a0>   |222aa2b0>   |22ba220a>   
+          -0.959175    -0.163938    +0.116670    +0.081977    -0.056477    
+===========================================================================
+
+AO Composition of core MOs:
+# MO  (AO) label : coeff                      
+0     O2 1s (18): +0.7072       O1 1s (0): -0.7072        O1 2s (1): +0.0161        O2 2s (19): -0.0161       O2 2pz (22): -0.0081     
+1     O2 1s (18): +0.7065       O1 1s (0): +0.7065        O1 2s (1): -0.0285        O2 2s (19): -0.0285       O1 2pz (4): +0.0091      
+
+AO Composition of active MOs:
+# MO  (AO) label : coeff                      
+2     O1 2s (1): -0.6974        O2 2s (19): -0.6974       O2 2pz (22): +0.2830      O1 2pz (4): -0.2830       O1 3s (2): +0.1795       
+3     O1 2s (1): +0.7493        O2 2s (19): -0.7493       O1 2pz (4): -0.2507       O2 2pz (22): -0.2507      O1 3pz (7): +0.0874      
+4     O2 2pz (22): -0.7146      O1 2pz (4): +0.7146       O1 2s (1): -0.2340        O2 2s (19): -0.2340       O2 3pz (25): +0.1426     
+5     O1 2px (5): +0.7068       O2 2px (23): +0.7068      O1 3px (8): -0.0942       O2 3px (26): -0.0942      O1 3dxz (12): +0.0409    
+6     O2 2py (21): -0.6998      O1 2py (3): -0.6998       O2 3py (24): +0.0875      O1 3py (6): +0.0875       O2 3dyz (28): +0.0459    
+7     O1 2px (5): +0.8439       O2 2px (23): -0.8439      O1 3px (8): -0.0340       O2 3px (26): +0.0340      O1 3dxz (12): -0.0043    
+8     O2 2py (21): +0.9603      O1 2py (3): -0.9603       O2 3py (24): -0.2495      O1 3py (6): +0.2495       O2 3dyz (28): -0.0082    
+9     O2 2pz (22): -1.1609      O1 2pz (4): -1.1609       O1 2s (1): -0.6221        O2 2s (19): +0.6221       O2 3pz (25): +0.3220     
+Initial guess states:
+  Root 0:
+    |2222222a0000000000000000000000000000>:      -0.966268309155
+    |2222202a2000000000000000000000000000>:      -0.022982794804
+    |2222a2aabb00000000000000000000000000>:      -0.047030772121
+    |2222a2abab00000000000000000000000000>:      -0.003400593719
+    |2222a2abba00000000000000000000000000>:      -0.000685174570
+    |2222a2baab00000000000000000000000000>:       0.046460662584
+    |2222a2baba00000000000000000000000000>:       0.003447992201
+    |2222a2bbaa00000000000000000000000000>:       0.001302682589
+    |2222b2aaab00000000000000000000000000>:       0.002830484182
+    |2222b2aaba00000000000000000000000000>:       0.051163938892
+    |2222b2abaa00000000000000000000000000>:       0.004018101738
+    |2222b2baaa00000000000000000000000000>:      -0.044315352973
+    |22222aa2b000000000000000000000000000>:       0.081134083236
+    |22222ab2a000000000000000000000000000>:       0.113839675502
+    |22222ba2a000000000000000000000000000>:       0.032705592266
+    |2222022a2000000000000000000000000000>:      -0.038045131056
+    |222aab222000000000000000000000000000>:      -0.000703342007
+    |222aba222000000000000000000000000000>:       0.007222812874
+    |222baa222000000000000000000000000000>:       0.007926154881
+    |2222aa202b00000000000000000000000000>:       0.002395975491
+    |2222ab202a00000000000000000000000000>:       0.000293620938
+    |2222ba202a00000000000000000000000000>:      -0.002102354553
+    |2222220a2000000000000000000000000000>:      -0.166695098539
+    |222a222a0b00000000000000000000000000>:      -0.000125185341
+    |222a222b0a00000000000000000000000000>:       0.020777555993
+    |222b222a0a00000000000000000000000000>:       0.020902741334
+    |2222aa220b00000000000000000000000000>:       0.052320161753
+    |2222ab220a00000000000000000000000000>:      -0.004240977835
+    |2222ba220a00000000000000000000000000>:      -0.056561139588

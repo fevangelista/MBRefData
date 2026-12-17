@@ -15,7 +15,8 @@ def summary():
                        finest_epsilon=d["history"][-1]["epsilon"])
         rows.append(row)
     complete=sum(row["status"]=="converged" for row in rows)
-    data=dict(requested_species=len(rows),converged_species=complete,species=rows)
+    provisional = sum(row["status"] == "provisional" for row in rows)
+    data=dict(requested_species=len(rows),converged_species=complete,provisional_species=provisional,species=rows)
     references=json.loads((root/"rerun-reference-requests.json").read_text())
     requests=json.loads((root/"rerun-requests.json").read_text())
     coverage={}

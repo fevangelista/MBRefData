@@ -9,23 +9,14 @@ root = Path.home() / "MBRefData-runs/diatomics2021/dz-forte2"
 remote = Path("spark-6ad0")
 sys.path.insert(0, str(root))
 from fit import fit
+from stopping import limits, prediction
 
 controls = "H2 He2+ BeH+ BeH LiH Li2 BH CH OH OH+ HF HF+ B2".split()
-limits = dict(re_pm=.001, omega_e_cm1=.1, omega_exe_cm1=.1, D0_kcal_mol=.01)
+
 
 
 def read(path):
     return json.loads(path.read_text())
-
-
-def prediction(a, b):
-    # Fit Evar + PT2 against signed PT2. The intercept equals that of Evar.
-    x, y = a["pt2_Eh"], b["pt2_Eh"]
-    if abs(y) < 1e-14:
-        return b["total_energy_Eh"]
-    if abs(x - y) < 1e-14 or abs(y) >= abs(x):
-        raise ValueError("PT2 failed to decrease or is numerically degenerate")
-    return b["total_energy_Eh"] - y * (a["total_energy_Eh"] - b["total_energy_Eh"]) / (x - y)
 
 
 def extrapolate(base, data, history, config):
@@ -93,7 +84,7 @@ def update():
                   species={name: process(name, False) for name in config["molecules"]})
     save(report)
     print(time.ctime(), report["status"], flush=True)
-    return all((base/name/"results.json").exists() and read(base/name/"results.json")["status"]=="converged"
+    return all((base/name/"results.json").exists() and read(base/name/"results.json")["status"] in ("converged", "provisional")
                for name in config["molecules"]
                for base in [remote if (remote/name/"results.json").exists() else root])
 
