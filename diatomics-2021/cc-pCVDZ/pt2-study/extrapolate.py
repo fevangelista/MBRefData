@@ -10,7 +10,7 @@ remote = Path("spark-6ad0")
 sys.path.insert(0, str(root))
 from fit import fit
 
-controls = "H2 He2+ BeH+ BeH LiH Li2 BH CH OH OH+ HF HF+".split()
+controls = "H2 He2+ BeH+ BeH LiH Li2 BH CH OH OH+ HF HF+ B2".split()
 limits = dict(re_pm=.001, omega_e_cm1=.1, omega_exe_cm1=.1, D0_kcal_mol=.01)
 
 
@@ -48,20 +48,20 @@ def errors(predicted, target):
     return {key: abs(predicted[key]-target[key]) for key in limits}
 
 
-def evaluate(base, name, config, validation):
+def evaluate(base, name, config, validation, skip=1):
     data = read(base/name/"results.json")
     history = data["history"]
     if validation:
         if data["status"] != "converged" or len(history) < 3:
             raise ValueError("Missing held-out grid")
         target = history[-1]["properties"]
-        history = history[:-1]
+        history = history[:-skip]
     if len(history) < 2:
-        return dict(status="waiting for second grid")
+        return dict(status="insufficient training grids" if validation else "waiting for second grid")
     result = extrapolate(base, data, history, config)
     if validation:
         delta = errors(result["properties"], target)
-        result.update(held_out=target, raw_errors=errors(history[-1]["properties"], target),
+        result.update(held_out_epsilon=data["history"][-1]["epsilon"], held_out=target, raw_errors=errors(history[-1]["properties"], target),
                       extrapolated_errors=delta, passed=all(delta[k] <= limits[k] for k in limits))
     return result
 
@@ -73,27 +73,22 @@ def save(report):
 
 
 def update():
-    b2 = read(root/"B2/results.json")
-    if not any(h["epsilon"] == 1.5625e-6 for h in b2["history"]):
-        return False
     subprocess.run(["rsync", "-a", "--include=*/", "--include=results.json", "--include=epsilon-*.json",
                     "--exclude=*", "spark-6ad0:MBRefData-runs/diatomics2021/dz-forte2/", "spark-6ad0/"],
                    check=True, timeout=180)
-    bf = read(remote/"BF/results.json")
-    if not any(h["epsilon"] == 6.25e-6 for h in bf["history"]):
-        return False
     config = read(root/"input.json")
-    def process(name, validation):
+    def process(name, validation, skip=1):
         base = remote if (remote/name/"results.json").exists() else root
         if not (base/name/"results.json").exists():
             return dict(status="waiting for first grid")
         try:
-            return evaluate(base, name, config, validation)
+            return evaluate(base, name, config, validation, skip)
         except (ValueError, AssertionError, FileNotFoundError) as error:
             return dict(status="ineligible", reason=str(error))
     tests = {name: process(name, True) for name in controls}
     passed = all(row.get("passed") for row in tests.values())
-    report = dict(limits=limits, validation=tests, validation_passed=passed,
+    report = dict(two_grids_earlier={name: process(name, True, 2) for name in controls},
+                  limits=limits, validation=tests, validation_passed=passed,
                   status="provisional estimates" if passed else "validation failed, diagnostic estimates only",
                   species={name: process(name, False) for name in config["molecules"]})
     save(report)
